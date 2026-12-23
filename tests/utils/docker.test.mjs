@@ -39,3 +39,18 @@ describe('utils/docker', () => {
         expect(getDocker()).toBe(mock);
     });
 });
+
+describe('utils/docker with DOCKER_HOST', () => {
+    it('connects to DOCKER_HOST instead of the socket', () => {
+        const dockerPath = require.resolve('../../utils/docker.js');
+        delete require.cache[dockerPath];
+        process.env.DOCKER_HOST = 'tcp://proxy.test:2375';
+        try {
+            const docker = require('../../utils/docker.js')();
+            expect(docker.modem.host).toBe('proxy.test');
+            expect(docker.modem.socketPath).toBeFalsy();
+        } finally {
+            delete process.env.DOCKER_HOST;
+        }
+    });
+});
