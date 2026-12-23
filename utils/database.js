@@ -11,22 +11,24 @@ function getDb() {
         const dir = path.dirname(DB_PATH);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-        _db = new Database(DB_PATH);
-        _db.pragma('journal_mode = WAL');
-        _db.pragma('foreign_keys = ON');
-        runMigrations(_db);
+        const db = new Database(DB_PATH);
+        db.pragma('journal_mode = WAL');
+        db.pragma('foreign_keys = ON');
+        try {
+            runMigrations(db);
+        } catch (error) {
+            // Never keep a half set up handle: the next call must try again
+            db.close();
+            throw error;
+        }
+        _db = db;
     }
     return _db;
 }
 
-function runMigrations(db) {
+// The 1.x schema, which later migrations build on
+function createInitialSchema(db) {
     db.exec(`
-        CREATE TABLE IF NOT EXISTS migrations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            applied_at TEXT DEFAULT (datetime('now'))
-        );
-
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -85,54 +87,32 @@ function runMigrations(db) {
             api_key TEXT NOT NULL
         );
     `);
+}
 
-    // Seed default settings if empty
-    const count = db.prepare('SELECT COUNT(*) as c FROM settings').get();
-    if (count.c === 0) {
-        const defaults = {
-            apiKey: process.env.DOCKWATCH_API_KEY || 'dockwatch',
-            theme: 'dark',
-            updateCheckFrequency: '*/30 * * * *',
-            autoUpdate: '0',
-            notificationsEnabled: '1',
-            pruneImages: '0'
-        };
-        const insert = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
-        for (const [k, v] of Object.entries(defaults)) {
-            insert.run(k, v);
+const MIGRATIONS = [
+    { name: '001_initial_schema', up: createInitialSchema },
+    require('./migrations/002_upstream_schema'),
+];
+
+function runMigrations(db) {
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS migrations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            applied_at TEXT DEFAULT (datetime('now'))
+        );
+    `);
+    const applied = db.prepare('SELECT 1 FROM migrations WHERE name = ?');
+    const record = db.prepare('INSERT INTO migrations (name) VALUES (?)');
+    // One transaction: a failed upgrade leaves the database as it was
+    db.transaction(() => {
+        for (const migration of MIGRATIONS) {
+            if (applied.get(migration.name)) continue;
+            migration.up(db);
+            record.run(migration.name);
         }
-    }
-
-    // Seed default notification platforms if empty
-    const platCount = db.prepare('SELECT COUNT(*) as c FROM notification_platforms').get();
-    if (platCount.c === 0) {
-        const platforms = [
-            { name: 'Discord', type: 'discord' },
-            { name: 'Telegram', type: 'telegram' },
-            { name: 'Slack', type: 'slack' },
-            { name: 'Pushover', type: 'pushover' },
-            { name: 'Email', type: 'email' },
-            { name: 'Gotify', type: 'gotify' },
-            { name: 'Ntfy', type: 'ntfy' },
-            { name: 'Webhook', type: 'webhook' }
-        ];
-        const ins = db.prepare('INSERT INTO notification_platforms (name, type) VALUES (?, ?)');
-        for (const p of platforms) ins.run(p.name, p.type);
-    }
-
-    // Seed default notification triggers if empty
-    const trigCount = db.prepare('SELECT COUNT(*) as c FROM notification_triggers').get();
-    if (trigCount.c === 0) {
-        const triggers = [
-            'Container Started', 'Container Stopped', 'Container Unhealthy',
-            'Container Updated', 'Update Available', 'Container Error'
-        ];
-        const ins = db.prepare('INSERT INTO notification_triggers (name) VALUES (?)');
-        for (const t of triggers) ins.run(t);
-    }
-
-    // Record migration
-    db.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)').run('001_initial_schema');
+        db.prepare('UPDATE servers SET apikey = ? WHERE id = 1').run(process.env.DOCKWATCH_API_KEY || 'dockwatch');
+    })();
 }
 
 // For testing

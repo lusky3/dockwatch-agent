@@ -1,42 +1,20 @@
-const getDocker = require('../utils/docker');
+const { runJson, assertRef } = require('../utils/dockerCli');
+const { readJsonFile } = require('../utils/fileStore');
+const buildCreatePayload = require('../utils/createPayload');
 
+const fail = (res, code, error) => res.status(code).json({ code, error });
+
+// A preview of the create request, like upstream. It must not touch the container.
 const getContainerCreate = async (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+    const { name } = req.params_;
+    if (!name) return fail(res, 400, 'Missing name parameter');
     try {
-        const docker = getDocker();
-        const container = docker.getContainer(name);
-        const inspect = await container.inspect();
-
-        // Recreate container from inspect data
-        const config = {
-            Image: inspect.Config.Image,
-            name: inspect.Name.replace(/^\//, ''),
-            Env: inspect.Config.Env,
-            ExposedPorts: inspect.Config.ExposedPorts,
-            HostConfig: inspect.HostConfig,
-            NetworkingConfig: {
-                EndpointsConfig: inspect.NetworkSettings.Networks
-            },
-            Labels: inspect.Config.Labels,
-            Cmd: inspect.Config.Cmd,
-            Entrypoint: inspect.Config.Entrypoint,
-            WorkingDir: inspect.Config.WorkingDir,
-            Volumes: inspect.Config.Volumes
-        };
-
-        // Stop and remove old container
-        try { await container.stop(); } catch { /* may already be stopped */ }
-        try { await container.remove(); } catch { /* ignore */ }
-
-        // Create and start new container
-        const newContainer = await docker.createContainer(config);
-        await newContainer.start();
-        const newInspect = await newContainer.inspect();
-
-        res.json({ code: 200, response: { result: newInspect } });
+        const inspect = JSON.parse(await runJson(['inspect', assertRef(name)]));
+        if (!inspect[0]?.Config) return fail(res, 400, `Failed to get inspect for container: ${name}`);
+        const preview = buildCreatePayload(inspect, readJsonFile('dependency'));
+        res.json({ code: 200, response: { result: JSON.stringify(preview) } });
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        fail(res, error.status || 500, error.message);
     }
 };
 

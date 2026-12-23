@@ -1,316 +1,302 @@
+const crypto = require('node:crypto');
 const getDocker = require('../utils/docker');
+const getDb = require('../utils/database');
+const { run, runStreams, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
+const { readJsonFile } = require('../utils/fileStore');
+const { clearCache } = require('../utils/processList');
+const autoRun = require('../utils/autoRun');
+const buildCreatePayload = require('../utils/createPayload');
+const { truthy } = require('../middleware/params');
 
-// --- Existing endpoints ---
+// Endpoints whose upstream result is Docker CLI output run the CLI, so their
+// shapes match by construction. A docker command that fails is still HTTP 200
+// with docker's error text as the result, like upstream.
 
-const getProcessList = async (req, res) => {
+const ACTION_TIMEOUT_MS = 150_000;
+const LONG_TIMEOUT_MS = 15 * 60_000;
+const STATS_TIMEOUT_MS = 60_000;
+
+const send = (res, result) => res.json({ code: 200, response: { result } });
+
+/** Wraps a handler that returns the result; thrown errors keep their status. */
+const handle = (fn) => async (req, res) => {
     try {
-        const containers = await getDocker().listContainers({ all: true });
-        res.json({ code: 200, response: { result: containers } });
+        send(res, await fn(req.params_));
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        const status = error.status || 500;
+        res.status(status).json({ code: status, error: error.message });
     }
 };
 
-const getContainerInspect = async (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+/** A handler that changes containers or images, so the cached state is stale. */
+const mutate = (fn) => handle(async (params) => {
     try {
-        const container = getDocker().getContainer(name);
-        const data = await container.inspect();
-        res.json({ code: 200, response: { result: data } });
-    } catch (error) {
-        res.status(404).json({ code: 404, error: error.message });
+        return await fn(params);
+    } finally {
+        clearCache();
     }
+});
+
+const need = (params, key) => {
+    if (!params[key]) throw Object.assign(new Error(`Missing ${key} parameter`), { status: 400 });
+    return params[key];
 };
-
-const getContainerLogs = async (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const container = getDocker().getContainer(name);
-        const logs = await container.logs({ stdout: true, stderr: true, tail: 100, timestamps: true });
-        res.json({ code: 200, response: { result: logs.toString('utf8') } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
+const ref = (params, key) => assertRef(need(params, key));
+const words = (value) => (typeof value === 'string' ? value.split(/\s+/).filter(Boolean) : []);
+/** `params` split into arguments, honouring quotes as upstream's shell does. No shell runs. */
+const split = (value) => (typeof value === 'string' ? value.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+|\S+/g) || [] : [])
+    .map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
+/** A space-separated list of names, each of which must not look like an option. */
+const refs = (value) => {
+    const names = words(value);
+    names.forEach(assertRef);
+    return names.length ? names : [assertRef('')];
 };
+// A primary stops waiting after its remoteServerTimeout and sends the next step
+// of an update anyway, so the agent keeps the steps in order.
+const queues = new Map();
+function inOrder(name, fn) {
+    const next = (queues.get(name) || Promise.resolve()).catch(() => {}).then(() => fn());
+    queues.set(name, next);
+    const clear = () => { if (queues.get(name) === next) queues.delete(name); };
+    next.then(clear, clear);
+    return next;
+}
+const pulls = new Map();
 
-const postContainerStart = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const container = getDocker().getContainer(name);
-        await container.start();
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
+const parse = (json) => JSON.parse(json);
+const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
 
-const postContainerStop = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const container = getDocker().getContainer(name);
-        await container.stop();
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+// --- Read ---
 
-const postContainerRestart = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const container = getDocker().getContainer(name);
-        await container.restart();
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getProcessList = handle((params) => {
+    const custom = split(params.params);
+    if (!truthy(params.format) && custom.length) return run(['ps', ...custom]);
+    return runJson(['ps', '--all', '--no-trunc', '--size=false']);
+});
 
-// --- New endpoints ---
+const getStats = handle(() => runJson(['stats', '--all', '--no-trunc', '--no-stream'], { timeoutMs: STATS_TIMEOUT_MS }));
 
-const postContainerKill = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const container = getDocker().getContainer(name);
-        await container.kill();
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getContainerInspect = handle((params) => {
+    const names = refs(need(params, 'name'));
+    const custom = split(params.params);
+    if (!truthy(params.format) && custom.length) return run(['inspect', ...names, ...custom]);
+    return runJson(['inspect', ...names]);
+});
 
-const postContainerPull = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const docker = getDocker();
-        const container = docker.getContainer(name);
-        const inspect = await container.inspect();
-        const image = inspect.Config.Image;
-
-        const stream = await docker.pull(image);
-        await new Promise((resolve, reject) => {
-            docker.modem.followProgress(stream, (err, output) => {
-                if (err) reject(err);
-                else resolve(output);
-            });
+// Timestamps put the two streams back in the order they were written
+const getContainerLogs = handle(async (params) => {
+    const { stdout, stderr } = await runStreams(['logs', '--timestamps', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS });
+    const lines = [stdout, stderr].flatMap((stream) => {
+        let time = '';
+        return stream.split(/(?<=\n)/).filter(Boolean).map((line) => {
+            const stamped = /^(\d{4}-\d\d-\d\dT[\d:.]+Z) /.exec(line);
+            if (stamped) time = stamped[1];
+            return { time, text: stamped ? line.slice(stamped[0].length) : line };
         });
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+    });
+    const output = lines.sort((x, y) => (x.time > y.time) - (x.time < y.time)).map((line) => line.text).join('');
+    // The primary puts this into its page as HTML, and a container can write anything.
+    // (Upstream does not escape it.)
+    return output.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        .replaceAll('\n', '<br>').replaceAll('[36m', '').replaceAll('[31m', '').replaceAll('[0m', '');
+});
 
-const postContainerRemove = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+const getContainerPorts = handle((params) => run(['port', ref(params, 'name'), ...split(params.params)]));
+
+const getImagesSizes = handle(async () => {
+    const images = parse(await runJson(['images']));
+    return JSON.stringify(images.map(({ ID, Size }) => ({ ID, Size })));
+});
+
+const getNetworks = handle((params) => {
+    const args = split(params.params);
+    return run(['network', ...(args.length ? args : ['ls'])]);
+});
+
+// A daemon without containers is still reachable
+const getPermissions = handle(() => runStrict(['ps', '--quiet']).then(() => 'true', (error) => {
+    if (error.code) throw error; // the CLI itself could not be run
+    return 'false';
+}));
+
+// --- Orphans and unused ---
+
+/** Short IDs of the images behind any container. Throws if they cannot be listed. */
+async function usedImages() {
+    const ids = words(await runStrict(['ps', '--all', '--quiet', '--no-trunc']));
+    if (!ids.length) return new Set();
+    return new Set(parse(await runJson(['inspect', ...ids])).map((c) => shortId(c.Image)));
+}
+
+// Upstream means dangling images here, not containers
+const getOrphansContainers = handle(async () => {
+    const used = await usedImages();
+    const dangling = parse(await runJson(['images', '-f', 'dangling=true']));
+    return JSON.stringify(dangling.filter((image) => !used.has(shortId(image.ID))));
+});
+
+// Upstream means images no container uses
+const getUnusedContainers = handle(async () => {
+    const used = await usedImages();
+    const images = parse(await runJson(['images']));
+    return JSON.stringify(images
+        .filter((image) => !used.has(shortId(image.ID)))
+        .map(({ ID, Repository, Tag }) => ({ ID, Repository, Tag })));
+});
+
+const getOrphansNetworks = handle(async () => {
+    const orphans = [];
+    for (const network of parse(await runJson(['network', 'ls']))) {
+        if (['bridge', 'host', 'none'].includes(network.Name)) continue;
+        const [inspect] = parse(await runJson(['network', 'inspect', network.ID]));
+        if (inspect && Object.keys(inspect.Containers || {}).length === 0) orphans.push(network);
+    }
+    return JSON.stringify(orphans);
+});
+
+const getOrphansVolumes = handle(() => runJson(['volume', 'ls', '-f', 'dangling=true']));
+
+// --- Container actions ---
+
+function stopContainer(name) {
+    const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM containers WHERE hash = ?').get(md5(name));
+    const args = ['container', 'stop'];
+    let timeoutMs = ACTION_TIMEOUT_MS;
+    if (truthy(row?.shutdownDelay)) {
+        const seconds = Number(row.shutdownDelaySeconds) >= 5 ? Math.min(Math.floor(row.shutdownDelaySeconds), 3600) : 120;
+        args.push('-t', String(seconds));
+        timeoutMs = Math.max(timeoutMs, (seconds + 30) * 1000);
+    }
+    return run([...args, name], { timeoutMs });
+}
+
+const startContainer = (name) => run(['container', 'start', name], { timeoutMs: ACTION_TIMEOUT_MS });
+
+const logLine = (action, output) => `docker/container/${action}: ${JSON.stringify(output)}`;
+
+function dependenciesOf(name) {
+    const list = readJsonFile('dependency')?.[name]?.containers;
+    return Array.isArray(list) ? list.filter((d) => typeof d === 'string' && d && !d.startsWith('-')) : [];
+}
+
+/**
+ * Run the steps for a container and, when asked, for the containers that depend
+ * on it. With `dependencies` the result is upstream's list of log lines.
+ */
+const containerAction = (steps, heading) => mutate(async (params) => {
+    const name = ref(params, 'name');
+    const log = [];
+    let output;
+    const apply = async (target) => {
+        for (const [action, fn] of steps) {
+            output = await inOrder(target, () => fn(target));
+            log.push(logLine(action, output));
+        }
+    };
+
+    await apply(name);
+    if (!truthy(params.dependencies)) return output;
+
+    const dependencies = dependenciesOf(name);
+    if (dependencies.length) {
+        log.push(heading);
+        for (const dependency of dependencies) await apply(dependency);
+    }
+    return log;
+});
+
+// The headings, typos included, are upstream's
+const postContainerStart = containerAction([['start', startContainer]], 'starting dependenices...');
+const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...');
+const postContainerRestart = containerAction([['stop', stopContainer], ['start', startContainer]], 'restarting dependencies...');
+
+const containerCommand = (...command) => mutate((params) => {
+    const name = ref(params, 'name');
+    return inOrder(name, () => run(['container', ...command, name], { timeoutMs: ACTION_TIMEOUT_MS }));
+});
+
+const postContainerKill = containerCommand('kill');
+
+const postContainerRemove = containerCommand('rm', '-f');
+
+// `name` is an image reference here
+const postContainerPull = mutate(async (params) => {
+    const image = ref(params, 'name');
+    const pull = run(['image', 'pull', image], { timeoutMs: LONG_TIMEOUT_MS });
+    pulls.set(image, pull);
     try {
-        const container = getDocker().getContainer(name);
-        await container.remove({ force: true });
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        return await pull;
+    } finally {
+        if (pulls.get(image) === pull) pulls.delete(image);
     }
-};
+});
 
-const postContainerCreate = async (req, res) => {
-    const { inspect } = req.body;
-    if (!inspect) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+const postImageRemove = mutate((params) => run(['image', 'rm', ref(params, 'image')], { timeoutMs: ACTION_TIMEOUT_MS }));
+
+// The primary sends `id` for networks and `name` for volumes
+const postNetworkRemove = mutate((params) => run(['network', 'rm', assertRef(params.id || params.name)]));
+
+const postVolumeRemove = mutate((params) => run(['volume', 'rm', assertRef(params.name || params.id)]));
+
+// --- Create ---
+
+function parseInspect(value) {
     try {
-        const docker = getDocker();
-        const container = await docker.createContainer(inspect);
-        await container.start();
-        const data = await container.inspect();
-        res.json({ code: 200, response: { result: data } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+        const inspect = typeof value === 'string' ? JSON.parse(value) : value;
+        if ((Array.isArray(inspect) ? inspect[0] : inspect)?.Config) return inspect;
+    } catch { /* reported below */ }
+    throw Object.assign(new Error('Invalid inspect parameter'), { status: 400 });
+}
 
-const getContainerPorts = async (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+// Creates but does not start: the primary starts it. It has already removed the
+// original by now, so a refusal must reach it with Docker's own message.
+const postContainerCreate = mutate(async (params) => {
+    const inspect = parseInspect(need(params, 'inspect'));
+    let debug;
     try {
-        const container = getDocker().getContainer(name);
-        const data = await container.inspect();
-        const ports = data.NetworkSettings.Ports || {};
-        res.json({ code: 200, response: { result: ports } });
+        const built = buildCreatePayload(inspect, readJsonFile('dependency'));
+        debug = built.debug;
+        const name = assertRef(built.container);
+        // _query and _body keep the payload, environment values included, out of the URL
+        // Queued behind the stop and remove of this name, and ahead of its start
+        const created = await inOrder(name, async () => {
+            await pulls.get(built.payload.Image)?.catch(() => {});
+            return getDocker().createContainer({ _query: { name }, _body: built.payload });
+        });
+        return { Id: created.id, Warnings: [], debug };
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        return { message: error.json?.message || error.message, debug };
     }
-};
+});
 
+// Upstream no longer has create/compose; unchanged
 const getCreateCompose = async (req, res) => {
-    const { name } = req.query;
+    const { name } = req.params_;
     if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
     try {
-        const container = getDocker().getContainer(name);
+        const container = getDocker().getContainer(assertRef(name));
         const data = await container.inspect();
         const compose = buildComposeFromInspect(data);
         res.json({ code: 200, response: { result: compose } });
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        const status = error.status || 500;
+        res.status(status).json({ code: status, error: error.message });
     }
 };
 
-const getCreateRun = async (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+const getCreateRun = handle(async (params) => {
+    const name = ref(params, 'name');
     try {
-        const container = getDocker().getContainer(name);
-        const data = await container.inspect();
-        const cmd = buildRunFromInspect(data);
-        res.json({ code: 200, response: { result: cmd } });
+        const [container] = parse(toJsonArray(await runStrict(['inspect', name, '--format', '{{json .}}'])));
+        const [image] = parse(await runJson(['inspect', assertRef(container?.Config?.Image)]));
+        return autoRun(container, image || {});
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        if (error.status) throw error;
+        return error.message;
     }
-};
-
-const postImageRemove = async (req, res) => {
-    const { image } = req.body;
-    if (!image) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const img = getDocker().getImage(image);
-        await img.remove({ force: true });
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getImagesSizes = async (req, res) => {
-    try {
-        const images = await getDocker().listImages();
-        const sizes = images.map(i => ({
-            id: i.Id,
-            repoTags: i.RepoTags,
-            size: i.Size,
-            virtualSize: i.VirtualSize,
-            created: i.Created
-        }));
-        res.json({ code: 200, response: { result: sizes } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getNetworks = async (req, res) => {
-    try {
-        const networks = await getDocker().listNetworks();
-        res.json({ code: 200, response: { result: networks } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const postNetworkRemove = async (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const network = getDocker().getNetwork(name);
-        await network.remove();
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getOrphansContainers = async (req, res) => {
-    try {
-        const containers = await getDocker().listContainers({ all: true, filters: { status: ['exited'] } });
-        res.json({ code: 200, response: { result: containers } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getOrphansNetworks = async (req, res) => {
-    try {
-        const networks = await getDocker().listNetworks();
-        const orphaned = networks.filter(n =>
-            !['bridge', 'host', 'none'].includes(n.Name) &&
-            Object.keys(n.Containers || {}).length === 0
-        );
-        res.json({ code: 200, response: { result: orphaned } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getOrphansVolumes = async (req, res) => {
-    try {
-        const data = await getDocker().listVolumes();
-        const volumes = (data.Volumes || []).filter(v => {
-            const labels = v.Labels || {};
-            return Object.keys(labels).length === 0;
-        });
-        res.json({ code: 200, response: { result: volumes } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getPermissions = async (req, res) => {
-    try {
-        await getDocker().ping();
-        res.json({ code: 200, response: { result: { hasAccess: true } } });
-    } catch (error) {
-        res.json({ code: 200, response: { result: { hasAccess: false, error: error.message } } });
-    }
-};
-
-const getStats = async (req, res) => {
-    try {
-        const containers = await getDocker().listContainers({ all: true });
-        const statsPromises = containers
-            .filter(c => c.State === 'running')
-            .map(async (c) => {
-                try {
-                    const container = getDocker().getContainer(c.Id);
-                    const stats = await container.stats({ stream: false });
-                    return { id: c.Id, name: c.Names[0], stats };
-                } catch {
-                    return { id: c.Id, name: c.Names[0], stats: null };
-                }
-            });
-        const results = await Promise.all(statsPromises);
-        res.json({ code: 200, response: { result: results } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const getUnusedContainers = async (req, res) => {
-    try {
-        const containers = await getDocker().listContainers({
-            all: true,
-            filters: { status: ['created', 'exited'] }
-        });
-        res.json({ code: 200, response: { result: containers } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const postVolumeRemove = async (req, res) => {
-    const { id } = req.body;
-    if (!id) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const volume = getDocker().getVolume(id);
-        await volume.remove();
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-// --- Helpers ---
+});
 
 function extractPorts(portBindings) {
     const ports = [];
@@ -342,97 +328,27 @@ function buildComposeFromInspect(data) {
     return { services: { [cName]: svc } };
 }
 
-function buildRunFromInspect(data) {
-    const parts = ['docker run -d'];
-    const cName = data.Name.replace(/^\//, '');
-    parts.push(`--name ${cName}`);
+const postLogin = handle((params) => {
+    const registry = ref(params, 'registry');
+    const username = String(need(params, 'username'));
+    const password = String(need(params, 'password'));
+    // The password goes on stdin so it never shows in the process list
+    return run(['login', registry, '-u', username, '--password-stdin'], { input: password, timeoutMs: ACTION_TIMEOUT_MS });
+});
 
-    if (data.HostConfig.RestartPolicy?.Name) {
-        parts.push(`--restart ${data.HostConfig.RestartPolicy.Name}`);
-    }
-    for (const p of extractPorts(data.HostConfig.PortBindings)) {
-        parts.push(`-p ${p}`);
-    }
-    for (const bind of data.HostConfig.Binds ?? []) {
-        parts.push(`-v ${bind}`);
-    }
-    for (const env of data.Config.Env ?? []) {
-        parts.push(`-e ${env}`);
-    }
-    parts.push(data.Config.Image);
-    return parts.join(' \\\n  ');
-}
+const getContainerShell = handle(async (params) => {
+    const name = ref(params, 'name');
+    const command = String(need(params, 'params'));
+    const output = await run(['exec', name, 'sh', '-c', command], { timeoutMs: ACTION_TIMEOUT_MS });
+    // ANSI escape sequences
+    // eslint-disable-next-line no-control-regex
+    return JSON.stringify(output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim());
+});
 
-// --- POST /docker/login ---
-const postLogin = async (req, res) => {
-    const { registry, username, password } = req.body;
-    if (!registry) return res.status(400).json({ code: 400, error: 'Missing registry parameter' });
-    if (!username) return res.status(400).json({ code: 400, error: 'Missing username parameter' });
-    if (!password) return res.status(400).json({ code: 400, error: 'Missing password parameter' });
-    try {
-        const auth = { username, password, serveraddress: registry };
-        const result = await getDocker().checkAuth(auth);
-        res.json({ code: 200, response: { result } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-// --- GET /docker/container/shell ---
-const getContainerShell = async (req, res) => {
-    const { name, params } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing name parameter' });
-    if (!params) return res.status(400).json({ code: 400, error: 'Missing parameters' });
-    try {
-        const container = getDocker().getContainer(name);
-        const info = await container.inspect();
-        if (!info.State.Running) {
-            return res.json({ code: 200, response: { result: `Container ${name} is not running or does not exist` } });
-        }
-        const cmd = typeof params === 'string' ? params.split(' ') : params;
-        const exec = await container.exec({ Cmd: cmd, AttachStdout: true, AttachStderr: true });
-        const stream = await exec.start({ Detach: false, Tty: false });
-
-        // Demux the multiplexed Docker stream (8-byte header per frame)
-        const { PassThrough } = require('stream');
-        const stdout = new PassThrough();
-        const stderr = new PassThrough();
-        const docker = getDocker();
-        docker.modem.demuxStream(stream, stdout, stderr);
-
-        let output = '';
-        stdout.on('data', (chunk) => { output += chunk.toString(); });
-        stderr.on('data', (chunk) => { output += chunk.toString(); });
-
-        await new Promise((resolve) => {
-            stream.on('end', resolve);
-        });
-
-        res.json({ code: 200, response: { result: output.trim() } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-// --- GET /docker/compose/command ---
-const getComposeCommand = async (req, res) => {
-    const { name, params } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing name parameter' });
-    if (!params) return res.status(400).json({ code: 400, error: 'Missing parameters' });
-    try {
-        const { execFileSync } = require('child_process');
-        const args = params.split(/\s+/).filter(Boolean);
-        args.push(name);
-        const result = execFileSync('docker', ['compose', ...args], {
-            encoding: 'utf8',
-            timeout: 30000
-        }).trim();
-        res.json({ code: 200, response: { result } });
-    } catch (error) {
-        const output = error.stdout || error.stderr || error.message;
-        res.json({ code: 200, response: { result: output } });
-    }
-};
+const getComposeCommand = mutate((params) => {
+    const name = ref(params, 'name');
+    return run(['compose', ...split(need(params, 'params')), name], { timeoutMs: LONG_TIMEOUT_MS });
+});
 
 module.exports = {
     getProcessList, getContainerInspect, getContainerLogs,

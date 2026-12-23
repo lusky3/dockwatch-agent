@@ -9,15 +9,18 @@ function ensureDir() {
 
 function safeName(name) {
     const base = path.basename(String(name)).replaceAll(/[^a-zA-Z0-9_-]/g, '');
-    if (!base) throw new Error('Invalid name');
+    if (!base) throw Object.assign(new Error('Invalid name'), { status: 400 });
     return base;
 }
 
+const badName = () => Object.assign(new Error('Invalid name'), { status: 400 });
+
+// `name`, `name.log` or `group/name.log`, as upstream names logs
 function getLogPath(name) {
-    const sanitized = safeName(name);
-    const fp = path.join(LOG_DIR, `${sanitized}.log`);
-    const resolved = path.resolve(fp);
-    if (!resolved.startsWith(path.resolve(LOG_DIR))) throw new Error('Invalid path');
+    const parts = String(name).replace(/\.log$/, '').split('/');
+    if (parts.length > 2) throw badName();
+    const resolved = path.resolve(LOG_DIR, `${path.join(...parts.map(safeName))}.log`);
+    if (!resolved.startsWith(path.resolve(LOG_DIR) + path.sep)) throw badName();
     return resolved;
 }
 
@@ -28,17 +31,26 @@ function readLog(name) {
     return fs.readFileSync(fp, 'utf8');
 }
 
+const logExists = (name) => fs.existsSync(getLogPath(name));
+
+/** Returns the path, whether or not the file was there. */
 function deleteLog(name) {
     const fp = getLogPath(name);
     if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    return fp;
 }
 
+const logsIn = (dir, filter = () => true) => (fs.existsSync(dir)
+    ? fs.readdirSync(dir).filter((f) => f.endsWith('.log') && filter(f)).map((f) => path.join(dir, f))
+    : []);
+
+/** Removes a group directory's logs and the top-level logs prefixed with its name. */
 function purgeGroup(group) {
     ensureDir();
-    const prefix = safeName(group);
-    const files = fs.readdirSync(LOG_DIR).filter(f => f.startsWith(prefix) && f.endsWith('.log'));
-    for (const f of files) fs.unlinkSync(path.join(LOG_DIR, f));
-    return files.length;
+    const name = safeName(group);
+    const files = [...logsIn(path.join(LOG_DIR, name)), ...logsIn(LOG_DIR, (f) => f.startsWith(name))];
+    for (const file of files) fs.unlinkSync(file);
+    return files;
 }
 
 function appendLog(name, message) {
@@ -47,4 +59,4 @@ function appendLog(name, message) {
     fs.appendFileSync(getLogPath(name), line, 'utf8');
 }
 
-module.exports = { readLog, deleteLog, purgeGroup, appendLog };
+module.exports = { readLog, logExists, deleteLog, purgeGroup, appendLog };

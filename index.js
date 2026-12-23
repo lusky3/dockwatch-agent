@@ -3,8 +3,12 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
-const rateLimit = require('express-rate-limit');
+const { rateLimit, MemoryStore } = require('express-rate-limit');
 const authMiddleware = require('./middleware/auth');
+const dispatch = require('./middleware/dispatch');
+const params = require('./middleware/params');
+const redactUrl = require('./utils/redactUrl');
+const getDb = require('./utils/database');
 
 const app = express();
 const PORT = process.env.PORT || 9999;
@@ -12,21 +16,35 @@ const PORT = process.env.PORT || 9999;
 // Middleware
 app.use(helmet());
 app.use(cors());
+morgan.token('url', (req) => redactUrl(req.originalUrl || req.url));
 app.use(morgan('dev'));
-app.use(express.json());
 
-// Rate limiting
+// Rate limiting. Only rejected keys count: a primary makes many calls.
+const attempts = new MemoryStore();
 const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 100,
+    store: attempts,
     standardHeaders: true,
     legacyHeaders: false,
     message: { code: 429, error: 'Too many requests, please try again later' }
 });
 app.use('/api', apiLimiter);
 
-// Auth
+// Auth, before the body is read
 app.use('/api', authMiddleware);
+
+// The key was good, so take the request off the count now. Waiting for the
+// response would miss requests the primary gives up on.
+app.use('/api', (req, res, next) => {
+    attempts.decrement(req.rateLimit.key);
+    next();
+});
+
+// State files and inspect data from a primary can be large
+app.use('/api', express.json({ limit: '25mb' }));
+app.use('/api', dispatch);
+app.use('/api', params);
 
 // Routes
 app.use('/api/server', require('./routes/server'));
@@ -99,6 +117,21 @@ app.use('/api', (req, res) => {
         error: `Invalid ${req.method} request (endpoint=${req.path.replace('/', '')})`
     });
 });
+
+// Unreadable or oversized bodies
+app.use('/api', (error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    const status = error.status || 500;
+    res.status(status).json({ code: status, error: error.message });
+});
+
+// Migrate before serving, so that a failure stops the start and is seen
+if (require.main === module) {
+    getDb();
+    if (!process.env.DOCKWATCH_API_KEY || process.env.DOCKWATCH_API_KEY === 'dockwatch') {
+        console.warn('WARNING: DOCKWATCH_API_KEY is the public default. Set your own key.');
+    }
+}
 
 app.listen(PORT, () => {
     console.log(`Dockwatch Agent listening on port ${PORT}`);

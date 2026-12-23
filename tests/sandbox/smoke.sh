@@ -54,6 +54,7 @@ fi
 echo "--- Server ---"
 check "GET /api/server/ping" GET "/api/server/ping" 200
 check "GET /api/server/time" GET "/api/server/time" 200
+check "GET /api/?request= (upstream form)" GET "/api/?request=server/ping" 200
 
 echo "--- Docker ---"
 check "GET /api/docker/processList" GET "/api/docker/processList" 200
@@ -71,7 +72,7 @@ check "GET /api/nonexistent" GET "/api/nonexistent" 405
 echo "--- Container lifecycle (self) ---"
 # Get our own container ID to test inspect/logs/restart
 SELF_ID=$(curl -s -H "X-Api-Key: ${API_KEY}" "${AGENT_URL}/api/docker/processList" \
-    | grep -o '"Id":"[^"]*"' | head -1 | cut -d'"' -f4)
+    | grep -o '\\"ID\\":\\"[0-9a-f]*' | head -1 | grep -o '[0-9a-f]*$' || true)
 
 if [[ -n "$SELF_ID" ]]; then
     SHORT_ID="${SELF_ID:0:12}"

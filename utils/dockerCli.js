@@ -1,0 +1,73 @@
+const childProcess = require('node:child_process');
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_BUFFER = 64 * 1024 * 1024;
+
+let _exec = childProcess.execFile;
+
+/**
+ * Run `docker <args>` without a shell. Resolves on any exit status; rejects only
+ * when the binary itself cannot be run.
+ */
+function exec(args, { input, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+    return new Promise((resolve, reject) => {
+        const child = _exec('docker', args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8' },
+            (error, stdout, stderr) => {
+                if (error && (error.code === 'ENOENT' || error.code === 'EACCES')) return reject(error);
+                let failure = '';
+                if (error?.killed) failure = 'Error: docker command timed out\n';
+                if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') failure = 'Error: docker output was too large and has been cut off\n';
+                resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr) + failure });
+            });
+        // The command may exit before reading its input
+        child?.stdin?.on('error', () => {});
+        child?.stdin?.end(input);
+    });
+}
+
+/** {stdout, stderr}, for callers that care which is which. */
+const runStreams = exec;
+
+/** stdout followed by stderr, like upstream's `2>&1`. */
+async function run(args, opts) {
+    const { stdout, stderr } = await exec(args, opts);
+    return stdout + stderr;
+}
+
+/** Like run(), but a failed command rejects with docker's error text. */
+async function runStrict(args, opts) {
+    const { ok, stdout, stderr } = await exec(args, opts);
+    if (!ok) throw new Error(stderr.trim() || 'docker command failed');
+    return stdout;
+}
+
+function toJsonArray(stdout) {
+    const lines = stdout.split('\n').filter((line) => line.startsWith('{'));
+    return `[${lines.join(',')}]`;
+}
+
+/**
+ * Run with `--format '{{json .}}'` and return the lines as a JSON array string.
+ * A command that fails with no rows rejects, so that it is not read as "none";
+ * an item that has gone does not fail the others.
+ */
+async function runJson(args, opts) {
+    const { ok, stdout, stderr } = await exec([...args, '--format', '{{json .}}'], opts);
+    const json = toJsonArray(stdout);
+    // "No such ..." is an answer: the item is not there
+    if (!ok && json === '[]' && !/no such/i.test(stderr)) throw new Error(stderr.trim() || 'docker command failed');
+    return json;
+}
+
+/** Refuse anything the CLI would read as an option. */
+function assertRef(value) {
+    if (typeof value !== 'string' || value === '' || value.startsWith('-')) {
+        throw Object.assign(new Error('Invalid name, image or id'), { status: 400 });
+    }
+    return value;
+}
+
+// For testing: inject a fake execFile; no argument restores the real one
+const _setExec = (fn) => { _exec = fn || childProcess.execFile; };
+
+module.exports = { run, runStreams, runStrict, runJson, toJsonArray, assertRef, _setExec };

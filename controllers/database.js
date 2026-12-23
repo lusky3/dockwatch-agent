@@ -1,354 +1,261 @@
+const crypto = require('node:crypto');
 const getDb = require('../utils/database');
+const { truthy } = require('../middleware/params');
 
-// --- Container Settings ---
+// Result shapes follow upstream's api/database/endpoints.php: lists are objects
+// keyed by id, except groups and links.
 
-const postContainerAdd = (req, res) => {
-    const { hash, updates, frequency, restartUnhealthy, disableNotifications, shutdownDelay, shutdownDelaySeconds } = req.body;
-    if (!hash) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+const CONTAINER_COLUMNS = [
+    'updates', 'frequency', 'restartUnhealthy', 'disableNotifications', 'shutdownDelay', 'shutdownDelaySeconds',
+    'minAge', 'autoRestart', 'autoRestartFrequency', 'lastUpdateCronTime', 'containerGui',
+];
+const NULLABLE_COLUMNS = ['containerGui'];
+
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+
+/** Wraps a handler that returns the result; thrown errors keep their status. */
+const handle = (fn) => (req, res) => {
     try {
-        const db = getDb();
-        db.prepare(`INSERT INTO containers (hash, updates, frequency, restartUnhealthy, disableNotifications, shutdownDelay, shutdownDelaySeconds)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
-            hash, updates || 0, frequency || '', restartUnhealthy || 0,
-            disableNotifications || 0, shutdownDelay || 0, shutdownDelaySeconds || 0
-        );
-        res.json({ code: 200, response: { result: 'success' } });
+        const result = fn(req.params_);
+        res.json({ code: 200, response: { result: result === undefined ? null : result } });
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        const status = error.status || 500;
+        res.status(status).json({ code: status, error: error.message });
     }
 };
 
-const postContainerUpdate = (req, res) => {
-    const { hash, updates, frequency, restartUnhealthy, disableNotifications, shutdownDelay, shutdownDelaySeconds } = req.body;
-    if (!hash) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const db = getDb();
-        const fields = [];
-        const values = [];
-        if (updates !== undefined) { fields.push('updates = ?'); values.push(updates); }
-        if (frequency !== undefined) { fields.push('frequency = ?'); values.push(frequency); }
-        if (restartUnhealthy !== undefined) { fields.push('restartUnhealthy = ?'); values.push(restartUnhealthy); }
-        if (disableNotifications !== undefined) { fields.push('disableNotifications = ?'); values.push(disableNotifications); }
-        if (shutdownDelay !== undefined) { fields.push('shutdownDelay = ?'); values.push(shutdownDelay); }
-        if (shutdownDelaySeconds !== undefined) { fields.push('shutdownDelaySeconds = ?'); values.push(shutdownDelaySeconds); }
-        if (fields.length === 0) return res.json({ code: 200, response: { result: 'nothing to update' } });
-        values.push(hash);
-        db.prepare(`UPDATE containers SET ${fields.join(', ')} WHERE hash = ?`).run(...values);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
+const need = (params, key) => {
+    const value = params[key];
+    if (value === undefined || value === null || value === '') throw httpError(400, `Missing ${key} parameter`);
+    return value;
 };
 
-const getContainerByHash = (req, res) => {
-    const { hash } = req.query;
-    if (!hash) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const row = getDb().prepare('SELECT * FROM containers WHERE hash = ?').get(hash);
-        res.json({ code: 200, response: { result: row || null } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const all = (sql, ...args) => getDb().prepare(sql).all(...args);
+const one = (sql, ...args) => getDb().prepare(sql).get(...args);
+const exec = (sql, ...args) => getDb().prepare(sql).run(...args);
+const byId = (rows) => Object.fromEntries(rows.map((row) => [row.id, row]));
+const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
-const getContainers = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM containers').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+// --- Container settings ---
+
+const containers = () => byId(all('SELECT * FROM containers'));
+const containerByHash = (hash) => one('SELECT * FROM containers WHERE hash = ?', hash);
+const settings = () => Object.fromEntries(all('SELECT * FROM settings').map((r) => [r.key, r.value]));
+
+/** The known columns present in params, as SQLite values. Names never come from the request. */
+function containerFields(params) {
+    return CONTAINER_COLUMNS
+        .map((column) => [column, typeof params[column] === 'boolean' ? Number(params[column]) : params[column]])
+        .filter(([column, value]) => (value === null ? NULLABLE_COLUMNS.includes(column) : ['string', 'number'].includes(typeof value)));
+}
+
+function addContainer(params) {
+    const current = settings();
+    const fields = {
+        updates: current.updates || 3,
+        frequency: current.updatesFrequency || '0 0 * * *',
+        ...Object.fromEntries(containerFields(params)),
+        hash: String(need(params, 'hash')),
+    };
+    const columns = Object.keys(fields);
+    exec(`INSERT OR IGNORE INTO containers (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, ...Object.values(fields));
+}
+
+const postContainerAdd = handle((params) => { addContainer(params); });
+
+const postContainerUpdate = handle((params) => {
+    const hash = String(need(params, 'hash'));
+    const fields = containerFields(params);
+    if (fields.length) {
+        exec(`UPDATE containers SET ${fields.map(([column]) => `${column} = ?`).join(', ')} WHERE hash = ?`,
+            ...fields.map(([, value]) => value), hash);
     }
-};
+    return ''; // upstream returns the SQL error string
+});
+
+const postContainerDelete = handle((params) => { exec('DELETE FROM containers WHERE hash = ?', String(need(params, 'hash'))); });
+
+const getContainerByHash = handle((params) => {
+    const hash = String(need(params, 'hash'));
+    if (!containerByHash(hash)) addContainer({ hash });
+    return containerByHash(hash);
+});
+
+const getContainers = handle(containers);
 
 // --- Groups ---
 
-const postGroupAdd = (req, res) => {
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const info = getDb().prepare('INSERT INTO groups_ (name) VALUES (?)').run(name);
-        res.json({ code: 200, response: { result: { id: info.lastInsertRowid } } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const groupByHash = (hash) => one('SELECT id, hash, name FROM groups_ WHERE hash = ?', hash) || [];
 
-const postGroupDelete = (req, res) => {
-    const { id } = req.body;
-    if (!id) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        getDb().prepare('DELETE FROM groups_ WHERE id = ?').run(id);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const postGroupAdd = handle((params) => {
+    const name = String(need(params, 'name'));
+    return Number(exec('INSERT INTO groups_ (hash, name) VALUES (?, ?)', md5(name), name).lastInsertRowid);
+});
 
-const postGroupContainerUpdate = (req, res) => {
-    const { name, id } = req.body;
-    if (!name || !id) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        getDb().prepare('UPDATE groups_ SET name = ? WHERE id = ?').run(name, id);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+// Links go with the group through the foreign key
+const postGroupDelete = handle((params) => { exec('DELETE FROM groups_ WHERE id = ?', need(params, 'id')); });
 
-const getGroupByHash = (req, res) => {
-    const { hash } = req.query;
-    if (!hash) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const row = getDb().prepare('SELECT * FROM groups_ WHERE id = ?').get(hash);
-        res.json({ code: 200, response: { result: row || null } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const postGroupContainerUpdate = handle((params) => {
+    exec('UPDATE groups_ SET name = ? WHERE id = ?', String(need(params, 'name')), need(params, 'id'));
+});
 
-const getGroups = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM groups_').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getGroupByHash = handle((params) => groupByHash(String(need(params, 'hash'))));
 
-// --- Group/Container Links ---
+const getGroups = handle(() => all('SELECT id, hash, name FROM groups_'));
 
-const postGroupContainerLinkAdd = (req, res) => {
-    const { groupId, containerId } = req.body;
-    if (!groupId || !containerId) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        getDb().prepare('INSERT INTO group_container_links (group_id, container_id) VALUES (?, ?)').run(groupId, containerId);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+// --- Group/Container links ---
 
-const postGroupContainerLinkRemove = (req, res) => {
-    const { groupId, containerId } = req.body;
-    if (!groupId || !containerId) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        getDb().prepare('DELETE FROM group_container_links WHERE group_id = ? AND container_id = ?').run(groupId, containerId);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const postGroupContainerLinkAdd = handle((params) => {
+    exec('INSERT OR IGNORE INTO group_container_links (group_id, container_id) VALUES (?, ?)',
+        need(params, 'groupId'), need(params, 'containerId'));
+});
 
-const getGroupContainerLinks = (req, res) => {
-    const { group } = req.query;
-    if (!group) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const rows = getDb().prepare(
-            'SELECT c.* FROM containers c JOIN group_container_links gcl ON c.id = gcl.container_id WHERE gcl.group_id = ?'
-        ).all(group);
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const postGroupContainerLinkRemove = handle((params) => {
+    exec('DELETE FROM group_container_links WHERE group_id = ? AND container_id = ?',
+        need(params, 'groupId'), need(params, 'containerId'));
+});
 
-const getGroupLinks = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM group_container_links').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getGroupContainerLinks = handle((params) => all(
+    'SELECT c.* FROM containers c JOIN group_container_links l ON c.id = l.container_id WHERE l.group_id = ?',
+    need(params, 'group')));
+
+const getGroupLinks = handle(() => all('SELECT * FROM group_container_links'));
 
 // --- Notifications ---
 
-const getNotificationPlatforms = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM notification_platforms').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const links = () => byId(all('SELECT id, name, platform, platform_parameters, trigger_ids FROM notification_links'));
 
-const getNotificationTriggers = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM notification_triggers').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const triggerId = (name) => one('SELECT id FROM notification_triggers WHERE name = ? COLLATE NOCASE', name)?.id;
 
-const getNotificationTriggerEnabled = (req, res) => {
-    const { trigger } = req.query;
-    if (!trigger) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+function usesTrigger(link, id) {
     try {
-        const row = getDb().prepare('SELECT enabled FROM notification_triggers WHERE id = ?').get(trigger);
-        res.json({ code: 200, response: { result: row ? row.enabled : null } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        return [].concat(JSON.parse(link.trigger_ids)).some((t) => Number(t) === id);
+    } catch {
+        return false;
     }
-};
+}
 
-const postNotificationLinkAdd = (req, res) => {
-    const { platformId, triggerIds, platformParameters, senderName } = req.body;
-    if (!platformId || !triggerIds || !platformParameters || !senderName) {
-        return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    }
-    try {
-        const info = getDb().prepare(
-            'INSERT INTO notification_links (platform_id, trigger_ids, platform_parameters, sender_name) VALUES (?, ?, ?, ?)'
-        ).run(platformId, JSON.stringify(triggerIds), JSON.stringify(platformParameters), senderName);
-        res.json({ code: 200, response: { result: { id: info.lastInsertRowid } } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getNotificationPlatforms = handle(() => byId(all('SELECT * FROM notification_platforms')));
 
-const postNotificationLinkDelete = (req, res) => {
-    const { linkId } = req.body;
-    if (!linkId) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        getDb().prepare('DELETE FROM notification_links WHERE id = ?').run(linkId);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getNotificationTriggers = handle(() => byId(all('SELECT * FROM notification_triggers')));
 
-const postNotificationLinkUpdate = (req, res) => {
-    const { linkId, platformId, triggerIds, platformParameters, senderName } = req.body;
-    if (!linkId || !platformId || !triggerIds || !platformParameters || !senderName) {
-        return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    }
-    try {
-        getDb().prepare(
-            'UPDATE notification_links SET platform_id = ?, trigger_ids = ?, platform_parameters = ?, sender_name = ? WHERE id = ?'
-        ).run(platformId, JSON.stringify(triggerIds), JSON.stringify(platformParameters), senderName, linkId);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getNotificationTriggerEnabled = handle((params) => {
+    const id = triggerId(String(need(params, 'trigger')));
+    return Object.values(links()).some((link) => usesTrigger(link, id));
+});
 
-const getNotificationLinkByName = (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const row = getDb().prepare('SELECT * FROM notification_links WHERE sender_name = ?').get(name);
-        if (row) {
-            row.trigger_ids = JSON.parse(row.trigger_ids);
-            row.platform_parameters = JSON.parse(row.platform_parameters);
-        }
-        res.json({ code: 200, response: { result: row || null } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const json = (value, fallback) => (value === undefined ? fallback : JSON.stringify(value));
 
-const getLinks = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM notification_links').all();
-        const parsed = rows.map(r => ({
-            ...r,
-            trigger_ids: JSON.parse(r.trigger_ids),
-            platform_parameters: JSON.parse(r.platform_parameters)
-        }));
-        res.json({ code: 200, response: { result: parsed } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const postNotificationLinkAdd = handle((params) => {
+    exec('INSERT INTO notification_links (name, platform, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)',
+        String(params.senderName ?? ''), Number(need(params, 'platformId')),
+        json(params.platformParameters, '{}'), json(params.triggerIds, '[]'));
+    return links();
+});
+
+const postNotificationLinkDelete = handle((params) => {
+    exec('DELETE FROM notification_links WHERE id = ?', need(params, 'linkId'));
+    return links();
+});
+
+const postNotificationLinkUpdate = handle((params) => {
+    exec(`UPDATE notification_links SET platform = COALESCE(?, platform), name = COALESCE(?, name), platform_parameters = COALESCE(?, platform_parameters),
+        trigger_ids = COALESCE(?, trigger_ids) WHERE id = ?`,
+    params.platformId ? Number(params.platformId) : null,
+    params.senderName === undefined ? null : String(params.senderName),
+    json(params.platformParameters, null), json(params.triggerIds, null), need(params, 'linkId'));
+    return links();
+});
+
+// As upstream: the name has to be both the link's and one of its triggers'
+const getNotificationLinkByName = handle((params) => {
+    const name = String(need(params, 'name'));
+    const id = triggerId(name);
+    return Object.values(links()).find((link) => link.name === name && usesTrigger(link, id))?.platform ?? null;
+});
+
+const getLinks = handle(links);
 
 // --- Migrations ---
 
-const getMigrations = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM migrations').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getMigrations = handle(() => all('SELECT * FROM migrations'));
 
 // --- Servers ---
 
-const getServers = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM servers').all();
-        res.json({ code: 200, response: { result: rows } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const servers = () => byId(all('SELECT id, name, url, apikey FROM servers'));
 
-const postServers = (req, res) => {
-    const { serverList } = req.body;
-    if (!serverList) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const db = getDb();
-        db.prepare('DELETE FROM servers').run();
-        const ins = db.prepare('INSERT INTO servers (name, host, api_key) VALUES (?, ?, ?)');
-        const insertMany = db.transaction((list) => {
-            for (const s of list) ins.run(s.name || '', s.host || '', s.apiKey || s.api_key || '');
-        });
-        insertMany(Array.isArray(serverList) ? serverList : []);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+function saveServer(id, server) {
+    const text = (key) => (typeof server[key] === 'string' ? server[key] : null);
+    if (truthy(server.remove)) {
+        // Server 1 is this agent
+        if (id !== 1) exec('DELETE FROM servers WHERE id = ?', id);
+    } else if (id === 0) {
+        exec('INSERT INTO servers (name, url, apikey) VALUES (?, ?, ?)', text('name') ?? '', text('url') ?? '', text('apikey') ?? '');
+    } else {
+        // The key of server 1 comes from DOCKWATCH_API_KEY
+        exec('UPDATE servers SET name = COALESCE(?, name), url = COALESCE(?, url), apikey = COALESCE(?, apikey) WHERE id = ?',
+            text('name'), text('url'), id === 1 ? null : text('apikey'), id);
     }
-};
+}
+
+const getServers = handle(servers);
+
+// serverList is keyed by id, with 0 for a new server. Others are left alone.
+const postServers = handle((params) => {
+    const list = need(params, 'serverList');
+    if (typeof list !== 'object') throw httpError(400, 'Invalid serverList parameter');
+    getDb().transaction(() => {
+        for (const [key, server] of Object.entries(list)) {
+            if (/^\d+$/.test(key) && server && typeof server === 'object') saveServer(Number(key), server);
+        }
+    })();
+    return servers();
+});
+
+// --- Users ---
+
+const getUsers = handle(() => []);
+
+const postUsers = handle(() => { throw httpError(400, 'Users are not supported by dockwatch-agent'); });
 
 // --- Settings ---
 
-const getSettings = (req, res) => {
-    try {
-        const rows = getDb().prepare('SELECT * FROM settings').all();
-        const obj = {};
-        for (const r of rows) obj[r.key] = r.value;
-        res.json({ code: 200, response: { result: obj } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
+// PHP's string forms, which the primary expects back
+const settingValue = (v) => {
+    if (typeof v === 'boolean') return v ? '1' : '';
+    if (v === null) return '';
+    return typeof v === 'object' ? JSON.stringify(v) : String(v);
 };
 
-const postSettings = (req, res) => {
-    const { newSettings } = req.body;
-    if (!newSettings) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const db = getDb();
-        const upsert = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-        const updateAll = db.transaction((settings) => {
-            for (const [k, v] of Object.entries(settings)) upsert.run(k, String(v));
-        });
-        updateAll(newSettings);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+function saveSettings(entries) {
+    const upsert = getDb().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    getDb().transaction(() => {
+        for (const [key, value] of entries) upsert.run(key, settingValue(value));
+    })();
+    return settings();
+}
 
-const postSetting = (req, res) => {
-    const { setting, value } = req.body;
-    if (!setting || value === undefined) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        getDb().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-            .run(setting, String(value));
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const getSettings = handle(settings);
+
+const postSettings = handle((params) => {
+    const newSettings = need(params, 'newSettings');
+    if (typeof newSettings !== 'object') throw httpError(400, 'Invalid newSettings parameter');
+    return saveSettings(Object.entries(newSettings));
+});
+
+const postSetting = handle((params) => {
+    const setting = String(need(params, 'setting'));
+    if (params.value === undefined) throw httpError(400, 'Missing value parameter');
+    return saveSettings([[setting, params.value]]);
+});
 
 module.exports = {
-    postContainerAdd, postContainerUpdate, getContainerByHash, getContainers,
+    postContainerAdd, postContainerUpdate, postContainerDelete, getContainerByHash, getContainers,
     postGroupAdd, postGroupDelete, postGroupContainerUpdate, getGroupByHash, getGroups,
     postGroupContainerLinkAdd, postGroupContainerLinkRemove, getGroupContainerLinks, getGroupLinks,
     getNotificationPlatforms, getNotificationTriggers, getNotificationTriggerEnabled,
     postNotificationLinkAdd, postNotificationLinkDelete, postNotificationLinkUpdate,
     getNotificationLinkByName, getLinks,
-    getMigrations, getServers, postServers,
+    getMigrations, getServers, postServers, getUsers, postUsers,
     getSettings, postSettings, postSetting
 };
