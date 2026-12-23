@@ -16,7 +16,6 @@ const LONG_TIMEOUT_MS = 15 * 60_000;
 const STATS_TIMEOUT_MS = 60_000;
 
 const send = (res, result) => res.json({ code: 200, response: { result } });
-const badRequest = (res, error) => res.status(400).json({ code: 400, error });
 
 /** Wraps a handler that returns the result; thrown errors keep their status. */
 const handle = (fn) => async (req, res) => {
@@ -276,6 +275,7 @@ const getContainerShell = handle(async (params) => {
     const command = String(need(params, 'params'));
     const output = await run(['exec', name, 'sh', '-c', command], { timeoutMs: ACTION_TIMEOUT_MS });
     // ANSI escape sequences
+    // eslint-disable-next-line no-control-regex
     return JSON.stringify(output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim());
 });
 
