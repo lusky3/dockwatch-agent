@@ -101,7 +101,7 @@ function autoRun(container, image) {
     const command = [...programArgs, ...(config.Cmd || [])];
     if (command.length) add(quoted(command));
 
-    return lines.join('\n').replace(/\\+$/, '');
+    return lines.join('\n').slice(0, -1);
 }
 
 module.exports = autoRun;

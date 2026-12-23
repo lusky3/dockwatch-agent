@@ -97,7 +97,10 @@ const getContainerLogs = handle(async (params) => {
         });
     });
     const output = lines.sort((x, y) => (x.time > y.time) - (x.time < y.time)).map((line) => line.text).join('');
-    return output.replaceAll('\n', '<br>').replaceAll('[36m', '').replaceAll('[31m', '').replaceAll('[0m', '');
+    // The primary puts this into its page as HTML, and a container can write anything.
+    // (Upstream does not escape it.)
+    return output.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        .replaceAll('\n', '<br>').replaceAll('[36m', '').replaceAll('[31m', '').replaceAll('[0m', '');
 });
 
 const getContainerPorts = handle((params) => run(['port', ref(params, 'name'), ...split(params.params)]));
