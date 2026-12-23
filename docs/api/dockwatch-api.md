@@ -9,8 +9,21 @@ Parameter `?apikey={apikey}`
     curl "http://{host}:9999/api/database/containers?apikey={apikey}"
     ```
 
-An empty or missing key is always rejected with `401`. Upstream compares keys in constant time
-(`hash_equals`) and records failed attempts as `invalid_api_key` intrusion events.
+An empty or missing key is always rejected with `401`. Keys are compared in constant time. Only
+rejected requests count towards the rate limit (100 per 15 minutes).
+
+## Request forms
+
+Every endpoint can be called by path, or the way an upstream primary calls it, with the endpoint in
+a query parameter:
+
+```
+GET  /api/docker/processList?format=1
+GET  /api/?format=1&request=docker/processList
+```
+
+`endpoint` works like `request` and wins when both are present. Parameters are read from the query
+string and the JSON body (up to 25 MB).
 
 ## Responses
 
@@ -24,6 +37,10 @@ All responses are JSON with possible response codes:
     Invalid apikey
 === "405"
     Invalid endpoint or method for the used endpoint
+=== "413"
+    Request body too large
+=== "429"
+    Too many rejected requests
 
 Success example:
 
@@ -45,7 +62,35 @@ Error example:
 }
 ```
 
-## /api/database/* - 26
+A Docker command that fails is still `200`, with Docker's error text as the result.
+
+`stats/*` and `server/time` put their data directly in `response`, without `result`.
+
+## Result shapes
+
+| Endpoint | Result |
+| ----- | ----- |
+| `docker/processList`, `docker/stats` | JSON string: the rows of `docker ps` / `docker stats` |
+| `docker/container/inspect` | JSON string: array of `docker inspect` objects |
+| `docker/container/logs` | string, newlines as `<br>` |
+| `docker/container/{start,stop,restart}` | CLI output; with `dependencies`, a list of log lines |
+| `docker/container/create` | `{Id, Warnings}`, or `{message}` when Docker refuses |
+| `docker/create/run` | string: a `docker run` command |
+| `docker/container/shell` | JSON-encoded string of the output |
+| `docker/images/sizes` | JSON string: `[{ID, Size}]` |
+| `docker/orphans/containers` | JSON string: dangling images no container uses |
+| `docker/unused/containers` | JSON string: `[{ID, Repository, Tag}]` of images no container uses |
+| `docker/orphans/{networks,volumes}` | JSON string: rows of `docker network ls` / `docker volume ls` |
+| `docker/permissions` | `"true"` or `"false"` |
+| `dockerAPI/container/create` | JSON string: `{container, endpoint, payload, debug}` |
+| `database/{containers,servers,notification/*}` | objects keyed by id |
+| `database/groups`, `database/group/links` | arrays |
+| `database/settings`, `database/setting` | object of setting names to values |
+| `file/*` | the file's JSON, `[]` if it does not exist |
+| `server/log`, `server/log/delete`, `server/log/purge` | JSON string: `{header, log, error}` / `{deleted}` |
+| `server/task/run` | JSON string for the tasks below |
+
+## /api/database/* - 29
 
 ### <span style="display:none;">container/add</span>
 
@@ -62,6 +107,31 @@ Error example:
         | `disableNotifications` | int | no |
         | `shutdownDelay` | int | no |
         | `shutdownDelaySeconds` | int | no |
+        | `minAge` | int | no |
+        | `autoRestart` | int | no |
+        | `autoRestartFrequency` | str | no |
+        | `lastUpdateCronTime` | int | no |
+        | `containerGui` | str | no |
+
+### <span style="display:none;">container/delete</span>
+
+??? abstract "container/delete"
+    Endpoint: `/api/database/container/delete`<br>
+    Usage: Remove the settings of a container
+    === "POST"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `hash` | str | yes |
+
+### <span style="display:none;">container/group</span>
+
+??? abstract "container/group"
+    Endpoint: `/api/database/container/group`<br>
+    Usage: Return the group with this hash, or `[]`
+    === "GET"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `hash` | str | yes |
 
 ### <span style="display:none;">container/group/add</span>
 
@@ -108,6 +178,11 @@ Error example:
         | `disableNotifications` | int | no |
         | `shutdownDelay` | int | no |
         | `shutdownDelaySeconds` | int | no |
+        | `minAge` | int | no |
+        | `autoRestart` | int | no |
+        | `autoRestartFrequency` | str | no |
+        | `lastUpdateCronTime` | int | no |
+        | `containerGui` | str | no |
 
 ### <span style="display:none;">containers</span>
 
@@ -225,6 +300,14 @@ Error example:
         | ----- | ----- | ----- |
         | `linkId` | str | yes |
 
+### <span style="display:none;">notification/links</span>
+
+??? abstract "notification/links"
+    Endpoint: `/api/database/notification/links`<br>
+    Usage: Return the notification links (`database/links` is an alias)
+    === "GET"
+        No parameters
+
 ### <span style="display:none;">notification/link/platform/name</span>
 
 ??? abstract "notification/link/platform/name"
@@ -314,7 +397,7 @@ Error example:
 
 ??? abstract "users"
     Endpoint: `/api/database/users`<br>
-    Usage: Get/set Dockwatch login users. Passwords are never returned. In `userList`, an id of `0` creates a user, `remove` deletes one, otherwise the given fields are updated. Upstream only calls this on the local server, never on linked remotes. The agent does not implement it.
+    Usage: Get/set Dockwatch login users. Passwords are never returned. In `userList`, an id of `0` creates a user, `remove` deletes one, otherwise the given fields are updated. Upstream only calls this on the local server, never on linked remotes. The agent has no users: GET returns `[]` and POST returns `400`.
     === "GET"
         No parameters
     === "POST"
@@ -322,27 +405,29 @@ Error example:
         | ----- | ----- | ----- |
         | `userList` | object | yes |
 
-## /api/docker/* - 24
+## /api/docker/* - 28
 
 ### <span style="display:none;">container/create</span>
 
 ??? abstract "container/create"
     Endpoint: `/api/docker/container/create`<br>
-    Usage: Create a container from an inspect object
+    Usage: Create a container from inspect data. It is not started.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
-        | `inspect` | object | yes |
+        | `inspect` | str (JSON) | yes |
 
 ### <span style="display:none;">container/inspect</span>
 
 ??? abstract "container/inspect"
     Endpoint: `/api/docker/container/inspect`<br>
-    Usage: Return information about a container
+    Usage: Return information about one or more containers
     === "GET"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
-        | `name` | str | yes |
+        | `name` | str (space separated) | yes |
+        | `format` | bool | no |
+        | `params` | str | no |
 
 ### <span style="display:none;">container/kill</span>
 
@@ -422,6 +507,36 @@ Error example:
         | ----- | ----- | ----- |
         | `name` | str | yes |
 
+### <span style="display:none;">container/stats</span>
+
+??? abstract "container/stats"
+    Endpoint: `/api/docker/container/stats`<br>
+    Usage: Same as `docker/stats`
+    === "GET"
+        No parameters
+
+### <span style="display:none;">container/shell</span>
+
+??? abstract "container/shell"
+    Endpoint: `/api/docker/container/shell`<br>
+    Usage: Run a command in a container
+    === "GET"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `name` | str | yes |
+        | `params` | str | yes |
+
+### <span style="display:none;">compose/command</span>
+
+??? abstract "compose/command"
+    Endpoint: `/api/docker/compose/command`<br>
+    Usage: Run `docker compose <params> <name>`
+    === "GET"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `name` | str | yes |
+        | `params` | str | yes |
+
 ### <span style="display:none;">create/compose</span>
 
 ??? abstract "create/compose"
@@ -459,6 +574,18 @@ Error example:
     Usage: Return a list of image sizes
     === "GET"
         No parameters
+
+### <span style="display:none;">login</span>
+
+??? abstract "login"
+    Endpoint: `/api/docker/login`<br>
+    Usage: Log in to a registry; the password is passed on stdin
+    === "POST"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `registry` | str | yes |
+        | `username` | str | yes |
+        | `password` | str | yes |
 
 ### <span style="display:none;">network/remove</span>
 
@@ -538,11 +665,11 @@ Error example:
 
 ??? abstract "volume/remove"
     Endpoint: `/api/docker/volume/remove`<br>
-    Usage: Remove a volume
+    Usage: Remove a volume (`id` is accepted too)
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
-        | `id` | str | yes |
+        | `name` | str | yes |
 
 ## /api/dockerAPI/* - 1
 
@@ -550,13 +677,49 @@ Error example:
 
 ??? abstract "container/create"
     Endpoint: `/api/dockerAPI/container/create`<br>
-    Usage: Recreate a container based on its inspect using the docker API
+    Usage: Preview the create request for a container. Nothing is changed.
     === "GET"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
         | `name` | str | yes |
 
-## /api/file/* - 5
+## /api/file/* - 8
+
+### <span style="display:none;">health</span>
+
+??? abstract "health"
+    Endpoint: `/api/file/health`<br>
+    Usage: Get/set the contents of the health json file
+    === "GET"
+        No parameters
+    === "POST"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `contents` | json object or string | yes |
+
+### <span style="display:none;">commands</span>
+
+??? abstract "commands"
+    Endpoint: `/api/file/commands`<br>
+    Usage: Get/set the contents of the commands json file
+    === "GET"
+        No parameters
+    === "POST"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `contents` | json object or string | yes |
+
+### <span style="display:none;">metrics</span>
+
+??? abstract "metrics"
+    Endpoint: `/api/file/metrics`<br>
+    Usage: Get/set the contents of the metrics json file
+    === "GET"
+        No parameters
+    === "POST"
+        | Parameter | Type | Required |
+        | ----- | ----- | ----- |
+        | `contents` | json object or string | yes |
 
 ### <span style="display:none;">dependency</span>
 
@@ -598,7 +761,7 @@ Error example:
 
 ??? abstract "state"
     Endpoint: `/api/file/state`<br>
-    Usage: Get/set the contents of the state json file
+    Usage: GET returns the live container list (the stored file if Docker is unavailable); POST stores the file
     === "GET"
         No parameters
     === "POST"
@@ -610,7 +773,7 @@ Error example:
 
 ??? abstract "stats"
     Endpoint: `/api/file/stats`<br>
-    Usage: Get/set the contents of the stats json file
+    Usage: GET returns live `docker stats` rows (the stored file if Docker is unavailable); POST stores the file
     === "GET"
         No parameters
     === "POST"
@@ -624,7 +787,7 @@ Error example:
 
 ??? abstract "notification/test"
     Endpoint: `/api/notification/test`<br>
-    Usage: Send a test notification to a specific trigger
+    Usage: Not available. The agent sends no notifications and answers `400`.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
@@ -675,7 +838,7 @@ Error example:
 
 ??? abstract "task/run"
     Endpoint: `/api/server/task/run`<br>
-    Usage: Trigger a task to run
+    Usage: Run a task. Supported: `processList`, `pullFile`, `stateFile`, `dependencyFile`, `containersList`, `overviewStats`, `metrics`. Anything else returns a "not supported" result.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
