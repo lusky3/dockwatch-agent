@@ -4,6 +4,7 @@ const getDb = require('../utils/database');
 const { run, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
 const autoRun = require('../utils/autoRun');
+const buildCreatePayload = require('../utils/createPayload');
 const { truthy } = require('../middleware/params');
 
 // Endpoints whose upstream result is Docker CLI output run the CLI, so their
@@ -183,19 +184,28 @@ const postVolumeRemove = handle((params) => run(['volume', 'rm', assertRef(param
 
 // --- Create ---
 
-const postContainerCreate = async (req, res) => {
-    const { inspect } = req.params_;
-    if (!inspect) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+function parseInspect(value) {
     try {
-        const docker = getDocker();
-        const container = await docker.createContainer(inspect);
-        await container.start();
-        const data = await container.inspect();
-        res.json({ code: 200, response: { result: data } });
+        const inspect = typeof value === 'string' ? JSON.parse(value) : value;
+        if ((Array.isArray(inspect) ? inspect[0] : inspect)?.Config) return inspect;
+    } catch { /* reported below */ }
+    throw Object.assign(new Error('Invalid inspect parameter'), { status: 400 });
+}
+
+// Creates but does not start: the primary starts it. It has already removed the
+// original by now, so a refusal must reach it with Docker's own message.
+const postContainerCreate = handle(async (params) => {
+    const inspect = parseInspect(need(params, 'inspect'));
+    const { container, payload, debug } = buildCreatePayload(inspect, readJsonFile('dependency'));
+    assertRef(container);
+    try {
+        // _query and _body keep the payload, environment values included, out of the URL
+        const created = await getDocker().createContainer({ _query: { name: container }, _body: payload });
+        return { Id: created.id, Warnings: [], debug };
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        return { message: error.json?.message || error.message, debug };
     }
-};
+});
 
 // Upstream no longer has create/compose; unchanged
 const getCreateCompose = async (req, res) => {
