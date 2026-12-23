@@ -112,16 +112,26 @@ jobs:
           # main is protected (changes must go through a PR), so propose the
           # new baseline as a pull request instead of pushing directly.
           BRANCH="chore/upstream-api-baseline"
+          BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
           PR_URL=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
           if [ -n "$PR_URL" ]; then
-            # Leave an open PR alone: a reviewer may have pushed to it.
-            echo "Baseline PR already open: $PR_URL"
-            echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
-            exit 0
+            git fetch --depth=1 origin "$BRANCH"
+            if [ "$(git show FETCH_HEAD:.github/upstream-api-baseline.sha256)" = "$CURRENT_HASH" ]; then
+              echo "Baseline PR already open: $PR_URL"
+              echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # It covers an older upstream state. Refresh it, unless someone
+            # other than this workflow committed to it.
+            if [ "$(git log -1 --format=%ae FETCH_HEAD)" != "$BOT_EMAIL" ]; then
+              echo "::warning::$PR_URL is out of date and has commits from someone else; leaving it alone"
+              echo "pr_url=$PR_URL (out of date: it has manual commits, so it was not refreshed)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
 
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "$BOT_EMAIL"
           git fetch --depth=1 origin main
           git checkout -B "$BRANCH" FETCH_HEAD
 
@@ -141,7 +151,9 @@ jobs:
           REMOTE_SHA=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
           git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_SHA" origin "HEAD:refs/heads/$BRANCH"
 
-          if ! PR_URL=$(gh pr create --base main --head "$BRANCH" \
+          if [ -n "$PR_URL" ]; then
+            echo "Refreshed the open baseline PR: $PR_URL"
+          elif ! PR_URL=$(gh pr create --base main --head "$BRANCH" \
             --title "chore: update upstream API baseline" \
             --body "Automated baseline refresh from the Upstream API Monitor workflow."); then
             echo "::warning::Could not create the baseline PR; open it from the compare link"
@@ -150,7 +162,8 @@ jobs:
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
 
       - name: Open issue on change
-        if: steps.compare.outputs.changed == 'true'
+        # Report the change even when refreshing the baseline failed
+        if: ${{ !cancelled() && steps.compare.outputs.changed == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_HASH: ${{ steps.fetch.outputs.current_hash }}
@@ -159,6 +172,7 @@ jobs:
         run: |
           NOW=$(date -u +"%Y-%m-%d %H:%M UTC")
           UPSTREAM_URL="https://github.com/Notifiarr/dockwatch/tree/main/root/app/www/public"
+          PR_URL="${PR_URL:-not created, see the failed step in the workflow run}"
 
           # Avoid duplicates: comment on an open issue if there is one
           EXISTING=$(gh issue list --label "upstream-api-change" --state open --json number --jq '.[0].number // empty')
