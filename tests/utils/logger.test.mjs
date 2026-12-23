@@ -57,19 +57,13 @@ describe('Logger Utility', () => {
         appendLog('docker-stats', 'b');
         appendLog('other', 'c');
         const count = purgeGroup('docker');
-        expect(count).toBe(2);
+        expect(count).toHaveLength(2);
         expect(readLog('other')).toContain('c');
     });
 
-    it('sanitizes path traversal in name', () => {
-        // path.basename strips traversal, so '../../../etc/passwd' becomes 'passwd'
-        // which is a valid name — the key is it doesn't write outside LOG_DIR
-        appendLog('../../../etc/passwd', 'safe');
-        const content = readLog('../../../etc/passwd');
-        expect(content).toContain('safe');
-        // Verify it wrote to LOG_DIR/passwd.log, not /etc/passwd
-        const files = fs.readdirSync(TEST_LOG_DIR);
-        expect(files).toContain('passwd.log');
+    it('rejects path traversal in name', () => {
+        expect(() => appendLog('../../../etc/passwd', 'x')).toThrow('Invalid name');
+        expect(() => readLog('../../../etc/passwd')).toThrow('Invalid name');
     });
 
     it('rejects names with only special characters', () => {
@@ -84,5 +78,34 @@ describe('Logger Utility', () => {
         // path.basename('test/../../etc') => 'etc' which is valid after sanitization
         // but names with null bytes or only dots should fail
         expect(() => readLog('...')).toThrow();
+    });
+});
+
+describe('Logger groups', () => {
+    const write = (group, name) => {
+        fs.mkdirSync(path.join(TEST_LOG_DIR, group), { recursive: true });
+        fs.writeFileSync(path.join(TEST_LOG_DIR, group, name), 'x\n');
+    };
+    beforeEach(() => { cleanup(); });
+    afterAll(() => { cleanup(); });
+
+    it('reads group/name.log and name.log', () => {
+        write('system', 'ui.log');
+        appendLog('tasks', 'hello');
+        expect(readLog('system/ui.log')).toBe('x\n');
+        expect(readLog('tasks.log')).toContain('hello');
+    });
+
+    it('rejects deeper or escaping paths', () => {
+        for (const name of ['a/b/c.log', '../../etc/passwd', 'system/..', '..']) {
+            expect(() => readLog(name), name).toThrow();
+        }
+    });
+
+    it('purges the logs of a group directory', () => {
+        write('system', 'ui.log');
+        write('system', 'keep.txt');
+        expect(purgeGroup('system')).toHaveLength(1);
+        expect(fs.readdirSync(path.join(TEST_LOG_DIR, 'system'))).toEqual(['keep.txt']);
     });
 });

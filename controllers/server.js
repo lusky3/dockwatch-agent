@@ -1,72 +1,70 @@
 const pkg = require('../package.json');
-const { readLog, deleteLog, purgeGroup, appendLog } = require('../utils/logger');
+const { readLog, logExists, deleteLog, purgeGroup } = require('../utils/logger');
+const { readJsonFile } = require('../utils/fileStore');
+const { getState, getContainerStats, getOverviewStats, getUsageMetrics } = require('../utils/containerStats');
 
-const getServerPing = (req, res) => {
-    const version = `v${pkg.version}`;
-    res.json({
-        code: 200,
-        response: {
-            result: `${version} - ${version}`
-        }
-    });
+const fail = (res, error) => {
+    const status = error.status || 500;
+    res.status(status).json({ code: status, error: error.message });
 };
 
+/** Requires `key`, then wraps what fn returns as the result. */
+const handle = (key, fn) => async (req, res) => {
+    const value = req.params_?.[key];
+    if (key && !value) return res.status(400).json({ code: 400, error: `Missing ${key} parameter` });
+    try {
+        res.json({ code: 200, response: { result: await fn(value) } });
+    } catch (error) {
+        fail(res, error);
+    }
+};
+
+const getServerPing = handle(null, () => `v${pkg.version} - v${pkg.version}`);
+
+// No `result` wrapper, as upstream
 const getServerTime = (req, res) => {
-    const now = new Date();
     res.json({
         code: 200,
         response: {
-            result: {
-                time: now.toISOString(),
-                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
-            }
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            time: new Date().toISOString()
         }
     });
 };
 
-const getServerLog = (req, res) => {
-    const { name } = req.query;
-    if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const contents = readLog(name);
-        res.json({ code: 200, response: { result: contents } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
+// --- Logs: JSON strings, shaped like upstream's functions/logger.php ---
+
+function viewLog(name) {
+    if (!logExists(name)) return JSON.stringify({ header: '', log: '', error: 'Selected log file not found' });
+    const lines = readLog(name).split(/(?<=\n)/).filter(Boolean);
+    const width = String(lines.length).length;
+    const log = lines.map((line, i) => `${String(i + 1).padEnd(width)} | ${line}`).join('');
+    return JSON.stringify({
+        header: `Lines: ${lines.length}`,
+        log: log.replaceAll('[ERROR]', '<span class="text-danger">[ERROR]</span>'),
+        error: ''
+    });
+}
+
+const getServerLog = handle('name', viewLog);
+const postLogDelete = handle('log', (log) => JSON.stringify({ deleted: deleteLog(log) }));
+const postLogPurge = handle('group', (group) => JSON.stringify({ deleted: purgeGroup(group) }));
+
+// --- Tasks: only the ones that read something. The agent has no crons. ---
+
+const TASKS = {
+    processList: getState,
+    stateFile: getState,
+    pullFile: () => readJsonFile('pull'),
+    dependencyFile: () => readJsonFile('dependency'),
+    containersList: getContainerStats,
+    overviewStats: getOverviewStats,
+    metrics: getUsageMetrics,
 };
 
-const postLogDelete = (req, res) => {
-    const { log } = req.body;
-    if (!log) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        deleteLog(log);
-        res.json({ code: 200, response: { result: 'success' } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const postLogPurge = (req, res) => {
-    const { group } = req.body;
-    if (!group) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        const count = purgeGroup(group);
-        res.json({ code: 200, response: { result: `Purged ${count} log(s)` } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
-
-const postTaskRun = (req, res) => {
-    const { task } = req.body;
-    if (!task) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
-    try {
-        appendLog('tasks', `Task triggered: ${task}`);
-        res.json({ code: 200, response: { result: `Task '${task}' triggered` } });
-    } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
-    }
-};
+const postTaskRun = handle('task', async (task) => (Object.hasOwn(TASKS, task)
+    ? JSON.stringify(await TASKS[task]())
+    : `Task '${task}' is not supported by dockwatch-agent`));
 
 module.exports = {
     getServerPing, getServerTime,

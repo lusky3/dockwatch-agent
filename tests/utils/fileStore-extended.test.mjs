@@ -29,7 +29,7 @@ describe('FileStore Utility - Extended coverage', () => {
     it('readJsonFile creates config directory if missing', () => {
         cleanup();
         const result = readJsonFile('dependency');
-        expect(result).toEqual({});
+        expect(result).toEqual([]);
         expect(fs.existsSync(TEST_CONFIG_DIR)).toBe(true);
     });
 
@@ -42,12 +42,12 @@ describe('FileStore Utility - Extended coverage', () => {
     });
 
     // Cover readJsonFile with corrupted JSON
-    it('readJsonFile returns empty object for corrupted JSON', () => {
+    it('readJsonFile returns [] for corrupted JSON', () => {
         if (!fs.existsSync(TEST_CONFIG_DIR)) fs.mkdirSync(TEST_CONFIG_DIR, { recursive: true });
         const fp = path.join(TEST_CONFIG_DIR, 'state.json');
         fs.writeFileSync(fp, '{invalid json!!!', 'utf8');
         const result = readJsonFile('state');
-        expect(result).toEqual({});
+        expect(result).toEqual([]);
     });
 
     // Cover all valid file names

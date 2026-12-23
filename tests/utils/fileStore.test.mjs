@@ -22,11 +22,11 @@ describe('FileStore Utility', () => {
     afterAll(() => { cleanup(); });
 
     it('FILES contains expected names', () => {
-        expect(FILES).toEqual(['dependency', 'pull', 'sse', 'state', 'stats']);
+        expect(FILES).toEqual(['health', 'commands', 'dependency', 'metrics', 'pull', 'sse', 'state', 'stats']);
     });
 
-    it('readJsonFile returns empty object for missing file', () => {
-        expect(readJsonFile('dependency')).toEqual({});
+    it('readJsonFile returns [] for missing file', () => {
+        expect(readJsonFile('dependency')).toEqual([]);
     });
 
     it('writeJsonFile and readJsonFile round-trip', () => {

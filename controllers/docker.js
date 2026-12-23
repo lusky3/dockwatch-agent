@@ -3,6 +3,7 @@ const getDocker = require('../utils/docker');
 const getDb = require('../utils/database');
 const { run, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
+const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
 const { truthy } = require('../middleware/params');
@@ -26,6 +27,15 @@ const handle = (fn) => async (req, res) => {
         res.status(status).json({ code: status, error: error.message });
     }
 };
+
+/** A handler that changes containers or images, so the cached state is stale. */
+const mutate = (fn) => handle(async (params) => {
+    try {
+        return await fn(params);
+    } finally {
+        clearCache();
+    }
+});
 
 const need = (params, key) => {
     if (!params[key]) throw Object.assign(new Error(`Missing ${key} parameter`), { status: 400 });
@@ -140,7 +150,7 @@ function dependenciesOf(name) {
  * Run the steps for a container and, when asked, for the containers that depend
  * on it. With `dependencies` the result is upstream's list of log lines.
  */
-const containerAction = (steps, heading) => handle(async (params) => {
+const containerAction = (steps, heading) => mutate(async (params) => {
     const name = ref(params, 'name');
     const log = [];
     let output;
@@ -167,19 +177,19 @@ const postContainerStart = containerAction([['start', startContainer]], 'startin
 const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...');
 const postContainerRestart = containerAction([['stop', stopContainer], ['start', startContainer]], 'restarting dependencies...');
 
-const postContainerKill = handle((params) => run(['container', 'kill', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS }));
+const postContainerKill = mutate((params) => run(['container', 'kill', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS }));
 
-const postContainerRemove = handle((params) => run(['container', 'rm', '-f', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS }));
+const postContainerRemove = mutate((params) => run(['container', 'rm', '-f', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS }));
 
 // `name` is an image reference here
-const postContainerPull = handle((params) => run(['image', 'pull', ref(params, 'name')], { timeoutMs: LONG_TIMEOUT_MS }));
+const postContainerPull = mutate((params) => run(['image', 'pull', ref(params, 'name')], { timeoutMs: LONG_TIMEOUT_MS }));
 
-const postImageRemove = handle((params) => run(['image', 'rm', ref(params, 'image')], { timeoutMs: ACTION_TIMEOUT_MS }));
+const postImageRemove = mutate((params) => run(['image', 'rm', ref(params, 'image')], { timeoutMs: ACTION_TIMEOUT_MS }));
 
 // The primary sends `id` for networks and `name` for volumes
-const postNetworkRemove = handle((params) => run(['network', 'rm', assertRef(params.id || params.name)]));
+const postNetworkRemove = mutate((params) => run(['network', 'rm', assertRef(params.id || params.name)]));
 
-const postVolumeRemove = handle((params) => run(['volume', 'rm', assertRef(params.name || params.id)]));
+const postVolumeRemove = mutate((params) => run(['volume', 'rm', assertRef(params.name || params.id)]));
 
 // --- Create ---
 
@@ -193,7 +203,7 @@ function parseInspect(value) {
 
 // Creates but does not start: the primary starts it. It has already removed the
 // original by now, so a refusal must reach it with Docker's own message.
-const postContainerCreate = handle(async (params) => {
+const postContainerCreate = mutate(async (params) => {
     const inspect = parseInspect(need(params, 'inspect'));
     const { container, payload, debug } = buildCreatePayload(inspect, readJsonFile('dependency'));
     assertRef(container);
@@ -279,7 +289,7 @@ const getContainerShell = handle(async (params) => {
     return JSON.stringify(output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim());
 });
 
-const getComposeCommand = handle((params) => {
+const getComposeCommand = mutate((params) => {
     const name = ref(params, 'name');
     return run(['compose', ...words(need(params, 'params')), name], { timeoutMs: LONG_TIMEOUT_MS });
 });

@@ -30,7 +30,7 @@ describe('Logger Utility - Extended coverage', () => {
     it('purgeGroup returns 0 when no files match', () => {
         appendLog('other', 'data');
         const count = purgeGroup('nomatch');
-        expect(count).toBe(0);
+        expect(count).toEqual([]);
     });
 
     // Cover purgeGroup with empty directory
@@ -38,7 +38,7 @@ describe('Logger Utility - Extended coverage', () => {
         // Ensure dir exists but is empty
         if (!fs.existsSync(TEST_LOG_DIR)) fs.mkdirSync(TEST_LOG_DIR, { recursive: true });
         const count = purgeGroup('anything');
-        expect(count).toBe(0);
+        expect(count).toEqual([]);
     });
 
     // Cover appendLog creating the directory
@@ -67,7 +67,7 @@ describe('Logger Utility - Extended coverage', () => {
     it('purgeGroup creates directory if missing', () => {
         cleanup();
         const count = purgeGroup('test');
-        expect(count).toBe(0);
+        expect(count).toEqual([]);
         expect(fs.existsSync(TEST_LOG_DIR)).toBe(true);
     });
 
