@@ -46,10 +46,17 @@ function toJsonArray(stdout) {
     return `[${lines.join(',')}]`;
 }
 
-/** Run with `--format '{{json .}}'` and return the lines as a JSON array string. */
+/**
+ * Run with `--format '{{json .}}'` and return the lines as a JSON array string.
+ * A command that fails with no rows rejects, so that it is not read as "none";
+ * an item that has gone does not fail the others.
+ */
 async function runJson(args, opts) {
-    const { stdout } = await exec([...args, '--format', '{{json .}}'], opts);
-    return toJsonArray(stdout);
+    const { ok, stdout, stderr } = await exec([...args, '--format', '{{json .}}'], opts);
+    const json = toJsonArray(stdout);
+    // "No such ..." is an answer: the item is not there
+    if (!ok && json === '[]' && !/no such/i.test(stderr)) throw new Error(stderr.trim() || 'docker command failed');
+    return json;
 }
 
 /** Refuse anything the CLI would read as an option. */

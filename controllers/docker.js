@@ -146,7 +146,7 @@ const getUnusedContainers = handle(async () => {
 const getOrphansNetworks = handle(async () => {
     const orphans = [];
     for (const network of parse(await runJson(['network', 'ls']))) {
-        if (['bridge', 'host', 'none'].some((skip) => network.Name.includes(skip))) continue;
+        if (['bridge', 'host', 'none'].includes(network.Name)) continue;
         const [inspect] = parse(await runJson(['network', 'inspect', network.ID]));
         if (inspect && Object.keys(inspect.Containers || {}).length === 0) orphans.push(network);
     }

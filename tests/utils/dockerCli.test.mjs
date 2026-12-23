@@ -59,7 +59,7 @@ describe('utils/dockerCli', () => {
     it("returns '[]' for no output and ignores non-JSON lines", async () => {
         fake();
         expect(await runJson(['ps'])).toBe('[]');
-        fake({ error: exit1, stdout: '\n[]\n', stderr: 'Error: nope\n' });
+        fake({ error: exit1, stdout: '\n[]\n', stderr: 'Error: No such object: x\n' });
         expect(await runJson(['inspect', 'x'])).toBe('[]');
     });
 

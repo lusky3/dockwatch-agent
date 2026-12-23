@@ -133,7 +133,7 @@ async function getOverviewStats() {
         stats.usage.memory += Number.parseFloat(usage.memPerc) || 0;
         if (!networkMode.startsWith('container:')) stats.usage.netIO += bytesFromString(usage.netIO);
 
-        stats.network[networkMode] = (stats.network[networkMode] || 0) + 1;
+        stats.network[networkMode] = (Object.hasOwn(stats.network, networkMode) ? stats.network[networkMode] : 0) + 1;
 
         if (!networkMode.startsWith('container:') && !networkMode.startsWith('host')) {
             const published = container.ports.map((p) => p.publicPort).filter((p) => p.length);

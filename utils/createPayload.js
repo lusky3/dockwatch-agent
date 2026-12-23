@@ -40,13 +40,19 @@ function fixMounts(mounts) {
 // Mounts. Without naming them the new container would get empty ones. (Upstream
 // does not do this.)
 function keepVolumes(host, mounts) {
-    if (!isEmpty(host.VolumesFrom)) return;
+    const volumes = (mounts || []).filter((m) => m.Type === 'volume' && m.Name);
+    // An anonymous --mount has no source, which would also give an empty volume
+    for (const mount of host.Mounts || []) {
+        if (mount.Type !== 'volume' || mount.Source) continue;
+        const current = volumes.find((m) => m.Destination === mount.Target);
+        if (current) mount.Source = current.Name;
+    }
     const taken = new Set([
         ...(host.Binds || []).map((bind) => bind.split(':')[1]),
         ...(host.Mounts || []).map((mount) => mount.Target),
     ]);
-    const kept = (mounts || [])
-        .filter((m) => m.Type === 'volume' && m.Name && !taken.has(m.Destination))
+    const kept = volumes
+        .filter((m) => !taken.has(m.Destination))
         .map((m) => `${m.Name}:${m.Destination}${m.RW === false ? ':ro' : ''}`);
     if (kept.length) host.Binds = [...(host.Binds || []), ...kept];
 }

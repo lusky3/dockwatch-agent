@@ -11,6 +11,12 @@ function duration(nanoseconds) {
 const q = (value) => String(value).replace(/[\\"$`]/g, '\\$&');
 const quoted = (values) => values.map((v) => `"${q(v)}"`).join(' ');
 
+// --health-cmd is run by the container's shell, so an exec-form check has to
+// have its arguments quoted for it. CMD-SHELL is already a shell line.
+const healthCommand = ([type, ...args]) => (type === 'CMD'
+    ? args.map((arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`)).join(' ')
+    : args.join(' '));
+
 const isFilled = (v) => Boolean(v) && (typeof v !== 'object' || Object.keys(v).length > 0);
 
 function autoRun(container, image) {
@@ -74,7 +80,7 @@ function autoRun(container, image) {
 
     const health = config.Healthcheck;
     if (health?.Test?.length && health.Test[0] !== 'NONE') {
-        add(`--health-cmd "${q(health.Test.slice(1).join(' '))}"`);
+        add(`--health-cmd "${q(healthCommand(health.Test))}"`);
         if (health.Interval) add(`--health-interval "${duration(health.Interval)}"`);
         if (health.Timeout) add(`--health-timeout "${duration(health.Timeout)}"`);
         if (health.Retries) add(`--health-retries "${health.Retries}"`);
