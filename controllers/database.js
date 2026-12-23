@@ -159,8 +159,9 @@ const postNotificationLinkDelete = handle((params) => {
 });
 
 const postNotificationLinkUpdate = handle((params) => {
-    exec(`UPDATE notification_links SET name = COALESCE(?, name), platform_parameters = COALESCE(?, platform_parameters),
+    exec(`UPDATE notification_links SET platform = COALESCE(?, platform), name = COALESCE(?, name), platform_parameters = COALESCE(?, platform_parameters),
         trigger_ids = COALESCE(?, trigger_ids) WHERE id = ?`,
+    params.platformId ? Number(params.platformId) : null,
     params.senderName === undefined ? null : String(params.senderName),
     json(params.platformParameters, null), json(params.triggerIds, null), need(params, 'linkId'));
     return links();

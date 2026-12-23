@@ -18,7 +18,8 @@ async function getState() {
 
 function uptime(startedAt) {
     const ms = Math.abs(Date.now() - Date.parse(startedAt));
-    if (Number.isNaN(ms)) return '00h00m';
+    // Docker gives year 1 to a container that never started
+    if (Number.isNaN(ms) || startedAt.startsWith('0001-')) return '00h00m';
     const minutes = Math.floor(ms / 60_000);
     return `${pad(Math.floor(minutes / 60))}h${pad(minutes % 60)}m`;
 }

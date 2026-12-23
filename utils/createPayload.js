@@ -36,6 +36,21 @@ function fixMounts(mounts) {
     return mounts;
 }
 
+// Volumes Docker made for the image's VOLUME lines appear only in the top-level
+// Mounts. Without naming them the new container would get empty ones. (Upstream
+// does not do this.)
+function keepVolumes(host, mounts) {
+    if (!isEmpty(host.VolumesFrom)) return;
+    const taken = new Set([
+        ...(host.Binds || []).map((bind) => bind.split(':')[1]),
+        ...(host.Mounts || []).map((mount) => mount.Target),
+    ]);
+    const kept = (mounts || [])
+        .filter((m) => m.Type === 'volume' && m.Name && !taken.has(m.Destination))
+        .map((m) => `${m.Name}:${m.Destination}${m.RW === false ? ':ro' : ''}`);
+    if (kept.length) host.Binds = [...(host.Binds || []), ...kept];
+}
+
 /**
  * @param {object|object[]} source  `docker inspect` of the container
  * @param {object} dependencyFile   {parent: {id, containers: [name]}}
@@ -72,6 +87,7 @@ function buildCreatePayload(source, dependencyFile) {
     }
     if (host.LogConfig) orNull(host.LogConfig, 'Config');
     host.Mounts = fixMounts(host.Mounts);
+    keepVolumes(host, inspect.Mounts);
 
     let usedDependencies = null;
     if (String(host.NetworkMode || '').includes('container:')) {

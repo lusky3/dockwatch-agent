@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const getDocker = require('../utils/docker');
 const getDb = require('../utils/database');
-const { run, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
+const { run, runStreams, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
@@ -85,8 +85,18 @@ const getContainerInspect = handle((params) => {
     return runJson(['inspect', ...names]);
 });
 
+// Timestamps put the two streams back in the order they were written
 const getContainerLogs = handle(async (params) => {
-    const output = await run(['logs', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS });
+    const { stdout, stderr } = await runStreams(['logs', '--timestamps', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS });
+    const lines = [stdout, stderr].flatMap((stream) => {
+        let time = '';
+        return stream.split(/(?<=\n)/).filter(Boolean).map((line) => {
+            const stamped = /^(\d{4}-\d\d-\d\dT[\d:.]+Z) /.exec(line);
+            if (stamped) time = stamped[1];
+            return { time, text: stamped ? line.slice(stamped[0].length) : line };
+        });
+    });
+    const output = lines.sort((x, y) => (x.time > y.time) - (x.time < y.time)).map((line) => line.text).join('');
     return output.replaceAll('\n', '<br>').replaceAll('[36m', '').replaceAll('[31m', '').replaceAll('[0m', '');
 });
 
@@ -97,9 +107,16 @@ const getImagesSizes = handle(async () => {
     return JSON.stringify(images.map(({ ID, Size }) => ({ ID, Size })));
 });
 
-const getNetworks = handle((params) => run(['network', ...split(params.params)]));
+const getNetworks = handle((params) => {
+    const args = split(params.params);
+    return run(['network', ...(args.length ? args : ['ls'])]);
+});
 
-const getPermissions = handle(async () => String(parse(await runJson(['ps', '--all', '--no-trunc', '--size=false'])).length > 0));
+// A daemon without containers is still reachable
+const getPermissions = handle(() => runStrict(['ps', '--quiet']).then(() => 'true', (error) => {
+    if (error.code) throw error; // the CLI itself could not be run
+    return 'false';
+}));
 
 // --- Orphans and unused ---
 
@@ -239,10 +256,12 @@ const postContainerCreate = mutate(async (params) => {
         const built = buildCreatePayload(inspect, readJsonFile('dependency'));
         debug = built.debug;
         const name = assertRef(built.container);
-        // The image may still be on its way
-        await pulls.get(built.payload.Image)?.catch(() => {});
         // _query and _body keep the payload, environment values included, out of the URL
-        const created = await getDocker().createContainer({ _query: { name }, _body: built.payload });
+        // Queued behind the stop and remove of this name, and ahead of its start
+        const created = await inOrder(name, async () => {
+            await pulls.get(built.payload.Image)?.catch(() => {});
+            return getDocker().createContainer({ _query: { name }, _body: built.payload });
+        });
         return { Id: created.id, Warnings: [], debug };
     } catch (error) {
         return { message: error.json?.message || error.message, debug };

@@ -67,7 +67,7 @@ describe('read endpoints', () => {
     it('logs converts newlines and strips colour codes', async () => {
         t.docker(ok('[36mone\n[31mtwo[0m\n'));
         expect(result(await t.get('/api/docker/container/logs?name=web'))).toBe('one<br>two<br>');
-        expect(t.args()).toEqual([['logs', 'web']]);
+        expect(t.args()).toEqual([['logs', '--timestamps', 'web']]);
     });
 
     it('ports runs docker port', async () => {

@@ -25,6 +25,9 @@ function exec(args, { input, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     });
 }
 
+/** {stdout, stderr}, for callers that care which is which. */
+const runStreams = exec;
+
 /** stdout followed by stderr, like upstream's `2>&1`. */
 async function run(args, opts) {
     const { stdout, stderr } = await exec(args, opts);
@@ -60,4 +63,4 @@ function assertRef(value) {
 // For testing: inject a fake execFile; no argument restores the real one
 const _setExec = (fn) => { _exec = fn || childProcess.execFile; };
 
-module.exports = { run, runStrict, runJson, toJsonArray, assertRef, _setExec };
+module.exports = { run, runStreams, runStrict, runJson, toJsonArray, assertRef, _setExec };

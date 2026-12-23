@@ -72,6 +72,8 @@ check('database/servers has the key of server 1', !empty($servers[1]['apikey']))
 
 [, $before] = inspectTarget();
 check('docker/container/inspect finds the throwaway container', !empty($before['Id']));
+$volume = fn($inspected) => $inspected['Mounts'][0]['Name'] ?? '';
+check('it has an anonymous volume', $volume($before) !== '');
 
 $preview = json_decode((string) call('dockerAPI/container/create', ['name' => $target])['result'], true);
 check('dockerAPI/container/create returns a payload', !empty($preview['payload']['Image']));
@@ -96,5 +98,6 @@ check(
     'the recreated container runs under a new ID',
     ($updated['State']['Running'] ?? false) && $updated['Id'] !== $before['Id']
 );
+check('it keeps the same volume', $volume($updated) === $volume($before));
 
 exit($failed ? 1 : 0);

@@ -17,7 +17,7 @@ rejected requests count towards the rate limit (100 per 15 minutes).
 Every endpoint can be called by path, or the way an upstream primary calls it, with the endpoint in
 a query parameter:
 
-```
+```http
 GET  /api/docker/processList?format=1
 GET  /api/?format=1&request=docker/processList
 ```
