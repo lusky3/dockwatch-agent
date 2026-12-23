@@ -22,22 +22,30 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Fetch the full tree for the API directory recursively
-          API_TREE=$(gh api repos/Notifiarr/dockwatch/git/trees/main?recursive=1 \
-            --jq '.tree[] | select(.path | startswith("root/app/www/public/api/")) | "\(.path) \(.sha)"' \
-            | sort)
+          set -euo pipefail
 
-          # Also grab the classes directory (business logic)
-          CLASS_TREE=$(gh api repos/Notifiarr/dockwatch/git/trees/main?recursive=1 \
-            --jq '.tree[] | select(.path | startswith("root/app/www/public/classes/")) | "\(.path) \(.sha)"' \
-            | sort)
+          # One fetch of the whole tree. Keep files only: directory entries
+          # change whenever anything below them does.
+          TREE=$(gh api 'repos/Notifiarr/dockwatch/git/trees/main?recursive=1')
+          if [ "$(jq -r '.truncated' <<< "$TREE")" != "false" ]; then
+            echo "::error::Upstream tree listing is truncated"
+            exit 1
+          fi
 
-          # Combine and hash
-          COMBINED=$(printf '%s\n%s' "$API_TREE" "$CLASS_TREE")
-          CURRENT_HASH=$(echo "$COMBINED" | sha256sum | cut -d' ' -f1)
+          # api/ and classes/ hold the endpoints and business logic, the listed
+          # functions/ files hold the wire format and result shapes, and
+          # migrations/ defines the schema and seed data.
+          jq -r '.tree[]
+            | select(.type == "blob")
+            | select(.path | test("^root/app/www/public/(api/|classes/|migrations/|functions/(api|curl|containers|docker|files|logger|memcache|stats|tasks)\\.php$)"))
+            | "\(.path) \(.sha)"' <<< "$TREE" | LC_ALL=C sort > /tmp/upstream-api-snapshot.txt
+          if [ ! -s /tmp/upstream-api-snapshot.txt ]; then
+            echo "::error::No monitored files found upstream"
+            exit 1
+          fi
 
+          CURRENT_HASH=$(sha256sum /tmp/upstream-api-snapshot.txt | cut -d' ' -f1)
           echo "current_hash=$CURRENT_HASH" >> "$GITHUB_OUTPUT"
-          echo "$COMBINED" > /tmp/upstream-api-snapshot.txt
           echo "Current upstream API hash: $CURRENT_HASH"
 
       - name: Compare with baseline
@@ -92,20 +100,76 @@ jobs:
             echo "summary=Baseline snapshot not found, cannot generate diff." >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Update baseline
+        id: baseline
+        if: steps.compare.outputs.changed == 'true' || steps.compare.outputs.changed == 'first-run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_HASH: ${{ steps.fetch.outputs.current_hash }}
+        run: |
+          set -euo pipefail
+
+          # main is protected (changes must go through a PR), so propose the
+          # new baseline as a pull request instead of pushing directly.
+          BRANCH="chore/upstream-api-baseline"
+          PR_URL=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [ -n "$PR_URL" ]; then
+            # Leave an open PR alone: a reviewer may have pushed to it.
+            echo "Baseline PR already open: $PR_URL"
+            echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --depth=1 origin main
+          git checkout -B "$BRANCH" FETCH_HEAD
+
+          mkdir -p .github
+          echo "$CURRENT_HASH" > .github/upstream-api-baseline.sha256
+          cp /tmp/upstream-api-snapshot.txt .github/upstream-api-snapshot.txt
+          git add .github/upstream-api-baseline.sha256 .github/upstream-api-snapshot.txt
+          if git diff --cached --quiet; then
+            echo "Baseline on main is already current"
+            exit 0
+          fi
+          git commit -m "chore: update upstream API baseline"
+
+          # A branch left over from an earlier run (merged or closed PR, or a
+          # failed PR creation) would reject a plain push. Replace it, but only
+          # if it still points where we just saw it.
+          REMOTE_SHA=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_SHA" origin "HEAD:refs/heads/$BRANCH"
+
+          if ! PR_URL=$(gh pr create --base main --head "$BRANCH" \
+            --title "chore: update upstream API baseline" \
+            --body "Automated baseline refresh from the Upstream API Monitor workflow."); then
+            echo "::warning::Could not create the baseline PR; open it from the compare link"
+            PR_URL="https://github.com/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1"
+          fi
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
       - name: Open issue on change
         if: steps.compare.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_HASH: ${{ steps.fetch.outputs.current_hash }}
           DIFF_SUMMARY: ${{ steps.diff.outputs.summary }}
+          PR_URL: ${{ steps.baseline.outputs.pr_url }}
         run: |
           NOW=$(date -u +"%Y-%m-%d %H:%M UTC")
-          UPSTREAM_URL="https://github.com/Notifiarr/dockwatch/tree/main/root/app/www/public/api"
+          UPSTREAM_URL="https://github.com/Notifiarr/dockwatch/tree/main/root/app/www/public"
 
           # Avoid duplicates: comment on an open issue if there is one
           EXISTING=$(gh issue list --label "upstream-api-change" --state open --json number --jq '.[0].number // empty')
 
           if [ -n "$EXISTING" ]; then
+            # Say each upstream state once
+            SEEN=$(gh issue view "$EXISTING" --json body,comments --jq '.body, .comments[].body')
+            if grep -qF "$CURRENT_HASH" <<< "$SEEN"; then
+              echo "Issue #$EXISTING already reports $CURRENT_HASH; nothing to add"
+              exit 0
+            fi
             {
               echo "## 🔄 Additional upstream API change detected"
               echo
@@ -115,6 +179,7 @@ jobs:
               echo "$DIFF_SUMMARY"
               echo
               echo "Review changes at: $UPSTREAM_URL"
+              echo "Baseline PR: $PR_URL"
             } > /tmp/issue-body.md
             gh issue comment "$EXISTING" --body-file /tmp/issue-body.md
             echo "Commented on existing issue #$EXISTING"
@@ -133,11 +198,14 @@ jobs:
               echo "1. Review the upstream changes: $UPSTREAM_URL"
               echo "2. Update our agent endpoints if needed"
               echo "3. Update the API docs in \`docs/api/dockwatch-api.md\`"
-              echo "4. Close this issue once addressed"
+              echo "4. Merge the baseline PR once reviewed: $PR_URL"
+              echo "5. Close this issue once addressed"
               echo
               echo "### Monitored paths"
               echo "- \`root/app/www/public/api/**\` (API endpoints)"
               echo "- \`root/app/www/public/classes/**\` (business logic)"
+              echo "- \`root/app/www/public/functions/{api,curl,containers,docker,files,logger,memcache,stats,tasks}.php\`"
+              echo "- \`root/app/www/public/migrations/**\` (schema and seed data)"
             } > /tmp/issue-body.md
             gh issue create \
               --title "Upstream Dockwatch API change detected" \
@@ -145,30 +213,3 @@ jobs:
               --body-file /tmp/issue-body.md
             echo "Created new issue"
           fi
-
-      - name: Update baseline
-        if: steps.compare.outputs.changed == 'true' || steps.compare.outputs.changed == 'first-run'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # main is protected (changes must go through a PR), so propose the
-          # new baseline as a pull request instead of pushing directly.
-          BRANCH="chore/upstream-api-baseline"
-          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')" ]; then
-            echo "Baseline PR already open; skipping"
-            exit 0
-          fi
-
-          mkdir -p .github
-          echo "${{ steps.fetch.outputs.current_hash }}" > .github/upstream-api-baseline.sha256
-          cp /tmp/upstream-api-snapshot.txt .github/upstream-api-snapshot.txt
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          git add .github/upstream-api-baseline.sha256 .github/upstream-api-snapshot.txt
-          git commit -m "chore: update upstream API baseline"
-          git push --set-upstream origin "$BRANCH"
-          gh pr create --base main --head "$BRANCH" \
-            --title "chore: update upstream API baseline" \
-            --body "Automated baseline refresh from the Upstream API Monitor workflow."
