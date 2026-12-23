@@ -34,9 +34,13 @@ Added as a remote server in Dockwatch, the agent serves:
 - Agent-side crons: scheduled updates, health restarts, pruning, sending notifications and usage history. A primary does not run these for its remote servers, so agent hosts do not get them.
 - WebSocket shell and compose streaming, SSE, Trivy and Snyk scans, and user logins.
 
+## Slow operations
+
+The primary waits `remoteServerTimeout` seconds (20 by default) for each call, then reports a failure. Raise it on the primary if pulls or stops on an agent host take longer. The agent still finishes what it started, and holds a create until the pull of its image is done.
+
 ## Upgrading from 1.x
 
-Version 2.0 is a breaking release. **Back up `/config` first**: the database is migrated on start and 1.x cannot read it afterwards.
+Version 2.0 is a breaking release. Stop the 1.x container and **back up `/config` first**: the database is migrated on start and 1.x cannot read it afterwards.
 
 - Results now have upstream's shapes (mostly Docker CLI output), so scripts that parsed 1.x responses need changes.
 - `dockerAPI/container/create` only previews. It no longer recreates the container.
@@ -161,7 +165,7 @@ Pass the key as:
 - Header: `X-Api-Key: your_key`
 - Query Param: `?apikey=your_key`
 
-Rejected keys are rate-limited to 100 attempts per 15-minute window. Authenticated requests are not limited.
+Rejected keys are rate-limited to 100 attempts per 15-minute window per client address. Authenticated requests do not count, but an address that is over the limit is refused even with a valid key. Behind a reverse proxy all clients share one address.
 
 ## Contributing
 

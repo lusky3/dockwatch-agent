@@ -6,7 +6,8 @@ const dispatch = (req, res, next) => {
     // `endpoint` wins over `request`, as upstream
     const name = req.query.endpoint ?? req.query.request;
     if (req.path !== '/' || name === undefined) return next();
-    if (typeof name !== 'string' || !NAME.test(name)) {
+    // An absolute-form request line leaves a full URL here, which cannot be rewritten
+    if (typeof name !== 'string' || !NAME.test(name) || !req.url.startsWith('/')) {
         return res.status(400).json({ code: 400, error: 'Invalid request parameter' });
     }
     const query = req.url.indexOf('?');

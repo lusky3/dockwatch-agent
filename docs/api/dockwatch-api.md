@@ -9,7 +9,7 @@ Parameter `?apikey={apikey}`
     curl "http://{host}:9999/api/database/containers?apikey={apikey}"
     ```
 
-An empty or missing key is always rejected with `401`. Keys are compared in constant time. Only
+A request with an empty or missing key is rejected with `401`. Set `DOCKWATCH_API_KEY`: when it is unset or empty the key is the public default `dockwatch`. Keys are compared in constant time. Only
 rejected requests count towards the rate limit (100 per 15 minutes).
 
 ## Request forms

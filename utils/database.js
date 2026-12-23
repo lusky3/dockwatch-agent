@@ -11,10 +11,17 @@ function getDb() {
         const dir = path.dirname(DB_PATH);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-        _db = new Database(DB_PATH);
-        _db.pragma('journal_mode = WAL');
-        _db.pragma('foreign_keys = ON');
-        runMigrations(_db);
+        const db = new Database(DB_PATH);
+        db.pragma('journal_mode = WAL');
+        db.pragma('foreign_keys = ON');
+        try {
+            runMigrations(db);
+        } catch (error) {
+            // Never keep a half set up handle: the next call must try again
+            db.close();
+            throw error;
+        }
+        _db = db;
     }
     return _db;
 }

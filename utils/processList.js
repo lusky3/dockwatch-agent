@@ -18,14 +18,15 @@ async function expand() {
         runJson(['images']),
     ])).map((json) => JSON.parse(json));
 
-    // By name: a container can disappear between ps and inspect
-    const inspectByName = new Map(inspects.map((i) => [String(i.Name).replace(/^\//, ''), i]));
+    // By ID: a container can disappear between ps and inspect, and legacy links
+    // give a row several names
+    const inspectById = new Map(inspects.map((i) => [i.Id, i]));
     const statsByName = new Map(stats.map((s) => [s.Name, s]));
     const sizeById = new Map(images.map((i) => [i.ID, i.Size]));
 
     return processes.map((process) => {
-        const inspect = inspectByName.get(process.Names);
-        const stat = statsByName.get(process.Names);
+        const inspect = inspectById.get(process.ID);
+        const stat = stats.find((s) => s.ID === process.ID) || statsByName.get(process.Names);
         const size = sizeById.get(String(inspect?.Image || '').replace('sha256:', '').slice(0, 12));
         return {
             ...process,

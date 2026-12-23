@@ -43,12 +43,27 @@ const need = (params, key) => {
 };
 const ref = (params, key) => assertRef(need(params, key));
 const words = (value) => (typeof value === 'string' ? value.split(/\s+/).filter(Boolean) : []);
+/** `params` split into arguments, honouring quotes as upstream's shell does. No shell runs. */
+const split = (value) => (typeof value === 'string' ? value.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+|\S+/g) || [] : [])
+    .map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
 /** A space-separated list of names, each of which must not look like an option. */
 const refs = (value) => {
     const names = words(value);
     names.forEach(assertRef);
     return names.length ? names : [assertRef('')];
 };
+// A primary stops waiting after its remoteServerTimeout and sends the next step
+// of an update anyway, so the agent keeps the steps in order.
+const queues = new Map();
+function inOrder(name, fn) {
+    const next = (queues.get(name) || Promise.resolve()).catch(() => {}).then(() => fn());
+    queues.set(name, next);
+    const clear = () => { if (queues.get(name) === next) queues.delete(name); };
+    next.then(clear, clear);
+    return next;
+}
+const pulls = new Map();
+
 const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 const parse = (json) => JSON.parse(json);
 const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
@@ -56,7 +71,7 @@ const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
 // --- Read ---
 
 const getProcessList = handle((params) => {
-    const custom = words(params.params);
+    const custom = split(params.params);
     if (!truthy(params.format) && custom.length) return run(['ps', ...custom]);
     return runJson(['ps', '--all', '--no-trunc', '--size=false']);
 });
@@ -65,7 +80,7 @@ const getStats = handle(() => runJson(['stats', '--all', '--no-trunc', '--no-str
 
 const getContainerInspect = handle((params) => {
     const names = refs(need(params, 'name'));
-    const custom = words(params.params);
+    const custom = split(params.params);
     if (!truthy(params.format) && custom.length) return run(['inspect', ...names, ...custom]);
     return runJson(['inspect', ...names]);
 });
@@ -75,14 +90,14 @@ const getContainerLogs = handle(async (params) => {
     return output.replaceAll('\n', '<br>').replaceAll('[36m', '').replaceAll('[31m', '').replaceAll('[0m', '');
 });
 
-const getContainerPorts = handle((params) => run(['port', ref(params, 'name'), ...words(params.params)]));
+const getContainerPorts = handle((params) => run(['port', ref(params, 'name'), ...split(params.params)]));
 
 const getImagesSizes = handle(async () => {
     const images = parse(await runJson(['images']));
     return JSON.stringify(images.map(({ ID, Size }) => ({ ID, Size })));
 });
 
-const getNetworks = handle((params) => run(['network', ...words(params.params)]));
+const getNetworks = handle((params) => run(['network', ...split(params.params)]));
 
 const getPermissions = handle(async () => String(parse(await runJson(['ps', '--all', '--no-trunc', '--size=false'])).length > 0));
 
@@ -130,7 +145,7 @@ function stopContainer(name) {
     const args = ['container', 'stop'];
     let timeoutMs = ACTION_TIMEOUT_MS;
     if (truthy(row?.shutdownDelay)) {
-        const seconds = Number(row.shutdownDelaySeconds) >= 5 ? Number(row.shutdownDelaySeconds) : 120;
+        const seconds = Number(row.shutdownDelaySeconds) >= 5 ? Math.min(Math.floor(row.shutdownDelaySeconds), 3600) : 120;
         args.push('-t', String(seconds));
         timeoutMs = Math.max(timeoutMs, (seconds + 30) * 1000);
     }
@@ -156,7 +171,7 @@ const containerAction = (steps, heading) => mutate(async (params) => {
     let output;
     const apply = async (target) => {
         for (const [action, fn] of steps) {
-            output = await fn(target);
+            output = await inOrder(target, () => fn(target));
             log.push(logLine(action, output));
         }
     };
@@ -177,12 +192,26 @@ const postContainerStart = containerAction([['start', startContainer]], 'startin
 const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...');
 const postContainerRestart = containerAction([['stop', stopContainer], ['start', startContainer]], 'restarting dependencies...');
 
-const postContainerKill = mutate((params) => run(['container', 'kill', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS }));
+const containerCommand = (...command) => mutate((params) => {
+    const name = ref(params, 'name');
+    return inOrder(name, () => run(['container', ...command, name], { timeoutMs: ACTION_TIMEOUT_MS }));
+});
 
-const postContainerRemove = mutate((params) => run(['container', 'rm', '-f', ref(params, 'name')], { timeoutMs: ACTION_TIMEOUT_MS }));
+const postContainerKill = containerCommand('kill');
+
+const postContainerRemove = containerCommand('rm', '-f');
 
 // `name` is an image reference here
-const postContainerPull = mutate((params) => run(['image', 'pull', ref(params, 'name')], { timeoutMs: LONG_TIMEOUT_MS }));
+const postContainerPull = mutate(async (params) => {
+    const image = ref(params, 'name');
+    const pull = run(['image', 'pull', image], { timeoutMs: LONG_TIMEOUT_MS });
+    pulls.set(image, pull);
+    try {
+        return await pull;
+    } finally {
+        if (pulls.get(image) === pull) pulls.delete(image);
+    }
+});
 
 const postImageRemove = mutate((params) => run(['image', 'rm', ref(params, 'image')], { timeoutMs: ACTION_TIMEOUT_MS }));
 
@@ -205,11 +234,15 @@ function parseInspect(value) {
 // original by now, so a refusal must reach it with Docker's own message.
 const postContainerCreate = mutate(async (params) => {
     const inspect = parseInspect(need(params, 'inspect'));
-    const { container, payload, debug } = buildCreatePayload(inspect, readJsonFile('dependency'));
-    assertRef(container);
+    let debug;
     try {
+        const built = buildCreatePayload(inspect, readJsonFile('dependency'));
+        debug = built.debug;
+        const name = assertRef(built.container);
+        // The image may still be on its way
+        await pulls.get(built.payload.Image)?.catch(() => {});
         // _query and _body keep the payload, environment values included, out of the URL
-        const created = await getDocker().createContainer({ _query: { name: container }, _body: payload });
+        const created = await getDocker().createContainer({ _query: { name }, _body: built.payload });
         return { Id: created.id, Warnings: [], debug };
     } catch (error) {
         return { message: error.json?.message || error.message, debug };
@@ -221,12 +254,13 @@ const getCreateCompose = async (req, res) => {
     const { name } = req.params_;
     if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
     try {
-        const container = getDocker().getContainer(name);
+        const container = getDocker().getContainer(assertRef(name));
         const data = await container.inspect();
         const compose = buildComposeFromInspect(data);
         res.json({ code: 200, response: { result: compose } });
     } catch (error) {
-        res.status(500).json({ code: 500, error: error.message });
+        const status = error.status || 500;
+        res.status(status).json({ code: status, error: error.message });
     }
 };
 
@@ -291,7 +325,7 @@ const getContainerShell = handle(async (params) => {
 
 const getComposeCommand = mutate((params) => {
     const name = ref(params, 'name');
-    return run(['compose', ...words(need(params, 'params')), name], { timeoutMs: LONG_TIMEOUT_MS });
+    return run(['compose', ...split(need(params, 'params')), name], { timeoutMs: LONG_TIMEOUT_MS });
 });
 
 module.exports = {
