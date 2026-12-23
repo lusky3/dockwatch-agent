@@ -5,6 +5,7 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const authMiddleware = require('./middleware/auth');
+const params = require('./middleware/params');
 
 const app = express();
 const PORT = process.env.PORT || 9999;
@@ -13,7 +14,6 @@ const PORT = process.env.PORT || 9999;
 app.use(helmet());
 app.use(cors());
 app.use(morgan('dev'));
-app.use(express.json());
 
 // Rate limiting
 const apiLimiter = rateLimit({
@@ -27,6 +27,10 @@ app.use('/api', apiLimiter);
 
 // Auth
 app.use('/api', authMiddleware);
+
+// Body and parameters
+app.use('/api', express.json());
+app.use('/api', params);
 
 // Routes
 app.use('/api/server', require('./routes/server'));

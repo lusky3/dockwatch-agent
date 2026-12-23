@@ -27,6 +27,7 @@ router.get('/orphans/networks', dc.getOrphansNetworks);
 router.get('/orphans/volumes', dc.getOrphansVolumes);
 router.get('/permissions', dc.getPermissions);
 router.get('/stats', dc.getStats);
+router.get('/container/stats', dc.getStats);
 router.get('/unused/containers', dc.getUnusedContainers);
 router.post('/volume/remove', dc.postVolumeRemove);
 router.post('/login', dc.postLogin);
