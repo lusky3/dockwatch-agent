@@ -5,10 +5,12 @@ const db = require('../controllers/database');
 // Container settings
 router.post('/container/add', db.postContainerAdd);
 router.post('/container/update', db.postContainerUpdate);
+router.post('/container/delete', db.postContainerDelete);
 router.get('/container/hash', db.getContainerByHash);
 router.get('/containers', db.getContainers);
 
 // Groups
+router.get('/container/group', db.getGroupByHash);
 router.post('/container/group/add', db.postGroupAdd);
 router.post('/container/group/delete', db.postGroupDelete);
 router.post('/group/container/update', db.postGroupContainerUpdate);
@@ -29,7 +31,12 @@ router.post('/notification/link/add', db.postNotificationLinkAdd);
 router.post('/notification/link/delete', db.postNotificationLinkDelete);
 router.post('/notification/link/update', db.postNotificationLinkUpdate);
 router.get('/notification/link/platform/name', db.getNotificationLinkByName);
-router.get('/links', db.getLinks);
+router.get('/notification/links', db.getLinks);
+router.get('/links', db.getLinks); // 1.x path
+
+// Users
+router.get('/users', db.getUsers);
+router.post('/users', db.postUsers);
 
 // Migrations
 router.get('/migrations', db.getMigrations);
