@@ -13,6 +13,7 @@ on:
       - "routes/**"
       - "utils/**"
       - "tests/sandbox/**"
+      - "tests/contract/**"
       - ".github/workflows/sandbox.yml"
   pull_request:
     branches: [main]
@@ -26,6 +27,7 @@ on:
       - "routes/**"
       - "utils/**"
       - "tests/sandbox/**"
+      - "tests/contract/**"
       - ".github/workflows/sandbox.yml"
 
 env:
@@ -69,6 +71,11 @@ jobs:
         run: |
           chmod +x tests/sandbox/smoke.sh
           API_KEY=${{ env.API_KEY }} tests/sandbox/smoke.sh
+
+      - name: Run the contract test with upstream's client
+        env:
+          IMAGE: dockwatch-agent:test
+        run: bash tests/contract/run.sh
 
       - name: Show agent logs on failure
         if: failure()

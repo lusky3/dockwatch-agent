@@ -5,6 +5,7 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const authMiddleware = require('./middleware/auth');
+const dispatch = require('./middleware/dispatch');
 const params = require('./middleware/params');
 
 const app = express();
@@ -15,21 +16,24 @@ app.use(helmet());
 app.use(cors());
 app.use(morgan('dev'));
 
-// Rate limiting
+// Rate limiting. Only rejected keys count: a primary makes many calls.
 const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 100,
     standardHeaders: true,
     legacyHeaders: false,
+    skipSuccessfulRequests: true,
+    requestWasSuccessful: (req, res) => res.statusCode !== 401,
     message: { code: 429, error: 'Too many requests, please try again later' }
 });
 app.use('/api', apiLimiter);
 
-// Auth
+// Auth, before the body is read
 app.use('/api', authMiddleware);
 
-// Body and parameters
-app.use('/api', express.json());
+// State files and inspect data from a primary can be large
+app.use('/api', express.json({ limit: '25mb' }));
+app.use('/api', dispatch);
 app.use('/api', params);
 
 // Routes
@@ -102,6 +106,13 @@ app.use('/api', (req, res) => {
         code: 405,
         error: `Invalid ${req.method} request (endpoint=${req.path.replace('/', '')})`
     });
+});
+
+// Unreadable or oversized bodies
+app.use('/api', (error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    const status = error.status || 500;
+    res.status(status).json({ code: status, error: error.message });
 });
 
 app.listen(PORT, () => {
