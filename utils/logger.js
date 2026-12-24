@@ -61,6 +61,20 @@ const DAY_MS = 86_400_000;
 // What appendLog starts an entry with
 const STAMP = /^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\] /;
 
+function trimFile(file, oldest) {
+    const lines = fs.readFileSync(file, 'utf8').split(/(?<=\n)/);
+    let expired = false;
+    const kept = lines.filter((line) => {
+        const stamp = STAMP.exec(line);
+        if (stamp) expired = Date.parse(stamp[1]) < oldest;
+        return !expired;
+    });
+    if (kept.length === lines.length) return 0;
+    if (kept.length) fs.writeFileSync(file, kept.join(''), 'utf8');
+    else fs.unlinkSync(file);
+    return lines.length - kept.length;
+}
+
 /**
  * Removes the group's entries older than `maxAgeDays` (at least 1), along with
  * their continuation lines, and any file left empty. Returns the lines removed.
@@ -69,17 +83,11 @@ function trimLogs(group, maxAgeDays) {
     const oldest = Date.now() - (maxAgeDays >= 1 ? maxAgeDays : 1) * DAY_MS;
     let removed = 0;
     for (const file of groupLogs(group)) {
-        const lines = fs.readFileSync(file, 'utf8').split(/(?<=\n)/);
-        let expired = false;
-        const kept = lines.filter((line) => {
-            const stamp = STAMP.exec(line);
-            if (stamp) expired = Date.parse(stamp[1]) < oldest;
-            return !expired;
-        });
-        if (kept.length === lines.length) continue;
-        removed += lines.length - kept.length;
-        if (kept.length) fs.writeFileSync(file, kept.join(''), 'utf8');
-        else fs.unlinkSync(file);
+        try {
+            removed += trimFile(file, oldest);
+        } catch (error) {
+            console.error(`Cannot trim ${file}: ${error.message}`);
+        }
     }
     return removed;
 }

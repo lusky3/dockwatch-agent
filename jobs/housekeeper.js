@@ -49,7 +49,8 @@ function removeGoneContainers({ now, log }) {
 
 async function recordUsage({ now, settings, log }) {
     const retention = Number(settings.usageMetricsRetention || 0);
-    if (!retention) return;
+    // Hourly, as upstream: the job runs every ten minutes
+    if (!retention || now.getMinutes() >= 10) return;
 
     const { usage } = await getOverviewStats(storedContainers());
     // Nothing worth a point, such as before the first state run

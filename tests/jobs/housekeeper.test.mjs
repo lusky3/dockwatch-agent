@@ -113,6 +113,14 @@ describe('usage metrics', () => {
         expect(getUsageMetrics().netIO).toBe('+1000 B over last day');
     });
 
+    it('records once an hour, on the first run of the hour', async () => {
+        host();
+        await job({ usageMetricsRetention: '1', now: new Date(2026, 0, 15, 12, 10) });
+        expect(fs.existsSync(path.join(t.dir, 'metrics.json'))).toBe(false);
+        await job({ usageMetricsRetention: '1', now: new Date(2026, 0, 15, 12, 9) });
+        expect(history().disk).toHaveLength(1);
+    });
+
     it('starts a history when there is none', async () => {
         host();
         await job({ usageMetricsRetention: '1' });
@@ -184,6 +192,16 @@ describe('trimLogs', () => {
     it.each([0, -5, Number.NaN])('keeps at least a day when asked for %s', (age) => {
         writeLog('crons/state', stamp(0.9, 'today'));
         expect(trimLogs('crons', age)).toBe(0);
+    });
+
+    it('carries on past a file it cannot read', () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        fs.mkdirSync(logFile('crons/a'), { recursive: true });
+        writeLog('crons/b', stamp(3, 'old'), stamp(0, 'new'));
+        expect(trimLogs('crons', 1)).toBe(1);
+        expect(readLogFile('crons/b')).not.toContain('old');
+        expect(error).toHaveBeenCalledWith(expect.stringContaining('a.log'));
+        error.mockRestore();
     });
 
     it('does nothing without logs', () => {
