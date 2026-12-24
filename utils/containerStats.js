@@ -88,8 +88,9 @@ function toContainer(process, pulls) {
     };
 }
 
-async function getContainerStats() {
-    const state = await getState();
+/** `processes` defaults to the live list. */
+async function getContainerStats(processes) {
+    const state = processes ?? await getState();
     const pulls = readJsonFile('pull');
     return (Array.isArray(state) ? state : []).map((process) => toContainer(process, pulls));
 }
@@ -103,7 +104,7 @@ function bytesFromString(value) {
     return exponent === undefined || exponent === null ? 0 : Math.round(Number(found[1]) * 1000 ** exponent);
 }
 
-async function getOverviewStats() {
+async function getOverviewStats(processes) {
     const stats = {
         status: { running: 0, stopped: 0, total: 0 },
         health: { healthy: 0, unhealthy: 0, unknown: 0 },
@@ -115,7 +116,7 @@ async function getOverviewStats() {
     };
     const PULLS = { 'Up to date': 'uptodate', Outdated: 'outdated', Ignored: 'ignored' };
 
-    for (const container of await getContainerStats()) {
+    for (const container of await getContainerStats(processes)) {
         if (container.status === 'running') stats.status.running++;
         if (container.status === 'exited') stats.status.stopped++;
         stats.status.total = stats.status.running + stats.status.stopped;

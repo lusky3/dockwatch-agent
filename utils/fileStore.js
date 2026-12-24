@@ -36,4 +36,4 @@ function writeJsonFile(name, contents) {
     fs.writeFileSync(filePath(name), text, 'utf8');
 }
 
-module.exports = { readJsonFile, writeJsonFile, FILES };
+module.exports = { readJsonFile, writeJsonFile, FILES, CONFIG_DIR };
