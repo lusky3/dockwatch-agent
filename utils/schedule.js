@@ -179,4 +179,4 @@ function start() {
     return () => clearTimeout(timer);
 }
 
-module.exports = { isDue, minuteTracker, whole, tick, runJob, start, logger, JOBS, SCHEDULES };
+module.exports = { isDue, minuteTracker, whole, tick, runJob, start, logger, isDisabled, JOBS, SCHEDULES };

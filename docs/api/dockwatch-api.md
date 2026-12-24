@@ -787,7 +787,7 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 
 ??? abstract "notification/test"
     Endpoint: `/api/notification/test`<br>
-    Usage: Not available. The agent sends no notifications and answers `400`.
+    Usage: Send the test message of the trigger `name` through one link. An error response carries the code the notification service gave.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |

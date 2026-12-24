@@ -9,11 +9,13 @@ on:
       - "package-lock.json"
       - "index.js"
       - "controllers/**"
+      - "jobs/**"
       - "middleware/**"
       - "routes/**"
       - "utils/**"
       - "tests/sandbox/**"
       - "tests/contract/**"
+      - "tests/integration-dind/**"
       - ".github/workflows/sandbox.yml"
   pull_request:
     branches: [main]
@@ -23,11 +25,13 @@ on:
       - "package-lock.json"
       - "index.js"
       - "controllers/**"
+      - "jobs/**"
       - "middleware/**"
       - "routes/**"
       - "utils/**"
       - "tests/sandbox/**"
       - "tests/contract/**"
+      - "tests/integration-dind/**"
       - ".github/workflows/sandbox.yml"
 
 env:
@@ -76,6 +80,23 @@ jobs:
         env:
           IMAGE: dockwatch-agent:test
         run: bash tests/contract/run.sh
+
+      # The state of upstream this version was written against. The Upstream API
+      # Monitor runs the same check against its current one.
+      - name: Check that no upstream route or job is missing from known.txt
+        env:
+          UPSTREAM_SHA: 76221fb8ea9721d7a28eb0ba82ad141d072ed44e
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/upstream"
+          curl -fsSL "https://codeload.github.com/Notifiarr/dockwatch/tar.gz/$UPSTREAM_SHA" \
+            | tar xz -C "$RUNNER_TEMP/upstream" --strip-components=1
+          bash tests/contract/completeness.sh "$RUNNER_TEMP/upstream"
+
+      - name: Run the jobs against a Docker of their own
+        env:
+          IMAGE: dockwatch-agent:test
+        run: bash tests/integration-dind/run.sh
 
       - name: Show agent logs on failure
         if: failure()

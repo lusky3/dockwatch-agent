@@ -13,6 +13,7 @@ Dockwatch Agent is a lightweight, headless implementation of the Dockwatch API. 
 
 - **Lightweight**: Built with Node.js and Express for minimal footprint.
 - **Headless**: No UI, designed to be controlled by a central Dockwatch instance.
+- **Runs on its own**: Checks for updates, watches health, prunes and backs up on the node, [on the schedules saved there](#scheduled-jobs), also while the primary is offline.
 - **Works with an upstream primary**: Accepts its `?request=` calls and returns the same result shapes. See [what is supported](#what-is-supported).
 - **Secure**: Authentication via `X-Api-Key` or `apikey` query parameter.
 - **Multi-arch**: Docker images published for `linux/amd64` and `linux/arm64`.
@@ -28,15 +29,83 @@ Added as a remote server in Dockwatch, the agent serves:
 - Commands (`inspect`, `port`, `exec`, `ps`, `network`, `compose`)
 - Container settings, groups, notification links, servers and settings storage
 - Viewing and purging the agent's logs
+- Notifications through Notifiarr, Telegram and Mattermost, including the test button
 
 ### Out of scope
 
-- Agent-side crons: scheduled updates, health restarts, pruning, sending notifications and usage history. A primary does not run these for its remote servers, so agent hosts do not get them.
 - WebSocket shell and compose streaming, SSE, Trivy and Snyk scans, and user logins.
+
+## Scheduled jobs
+
+> **Warning**
+> From version 2.1 the agent acts on the settings saved on it, starting with the first run after an upgrade. Version 2.0 stored them and did nothing. If a container was set to update, or pruning was switched on, that now happens. Check the settings of the node in Dockwatch before you upgrade. At each start the agent logs what is switched on (`docker logs dockwatch-agent`, lines with `cron-summary`).
+
+You set all of this in Dockwatch, on the node's own pages.
+
+| Job | Runs | Does |
+| --- | --- | --- |
+| `state` | every `stateCronTime` minutes (5) | Stores the container list. Reports containers that were added or removed or that changed state, and high CPU or memory use. Gives new containers the default update settings. |
+| `stats` | every minute | Stores the resource usage of each container |
+| `commands` | every minute | Runs the scheduled commands that are due, if they are for the node itself |
+| `pulls` | every minute, for the containers whose own schedule is due | Checks the registry for a newer image and reports it, or updates the container. Also does the scheduled restarts. |
+| `health` | every 15 minutes | Reports unhealthy containers, and restarts those set to restart when unhealthy |
+| `housekeeper` | every 10 minutes | Trims logs and usage history, removes old backups, and drops the settings of containers gone for 14 days |
+| `prune` | daily at `autoPruneHour` (12) | Removes unused images, volumes and networks, each only if it is switched on |
+| `backup` | daily at `backupTime` (03:00) | Copies the database and stored files to `/config/backups`. They contain credentials and are readable by the owner only. |
+
+Schedules use the time zone in `TZ`, which is UTC when unset. A run missed while the agent was down is not made up for.
+
+To turn a job off, disable its task in Dockwatch. `backup` has no such switch. For a single container, set its updates to ignore, and turn off its scheduled restart and its restart when unhealthy. To see what a job did, read its log in Dockwatch (`crons/<job>`) or the container's output.
+
+### Updates
+
+The old container is stopped and renamed to `<name>-dwa-old`. It is removed only once the new one has started and stayed up for 5 seconds. If that fails, the old one is put back and started. An update cut short by a restart of the agent is finished or undone at the next start.
+
+- **New image defaults apply.** Your own settings are kept: environment, command, labels, ports, networks and volumes, unnamed ones included. What was the same as the old image's default is left to the new image, so a changed command or variable in the new image takes effect. This also means that a setting of yours that equals the old default follows the new one. (Dockwatch itself keeps the old image's values.)
+- **Containers that use another's network** (`network_mode: container:` or `service:`) are recreated with it. If one of them fails, all of them are put back.
+- A stopped container is updated and stays stopped.
+
+An update is only reported, not applied, for:
+
+- images on Dockwatch's skip list (`cloudflared`, `traefik`, `swag`, `nginx`, `nginx-proxy-manager`, `caddy`, `cloudflareddns`), unless it is overridden in the settings, and any Dockwatch, this agent included
+- images younger than the container's minimum age, or of unknown age when there is a minimum
+- containers that are paused, were started with `--rm`, or belong to a swarm service
+- containers whose process or IPC namespace another container shares
+- containers with a dependent on their network that would have to move to a newer image it is not set to take
+- a container that mounts the Docker socket, when the agent itself uses a `tcp://` `DOCKER_HOST`: it may be the socket proxy
+
+The paused, `--rm`, swarm, shared namespace and socket proxy rules, and the agent itself, also hold for scheduled and health restarts. The skip list applies to health by container name: those are neither restarted nor reported.
+
+### Pruning
+
+- Images: every image that no container uses, not only untagged ones.
+- Volumes: **only unnamed ones** that no container uses. Named volumes are never pruned, unlike in Dockwatch itself. This needs Docker API 1.42 (Docker 23) or later. With an older one volumes are not pruned at all, because Docker would remove named ones too.
+- Networks: those that no container uses.
+
+Nothing is pruned while an update is running or unfinished.
+
+### Scheduled commands
+
+A Compose command that can remove volumes is refused: one with `-v`, `--volumes`, `-y` or `--yes`. The output of commands is not logged, only whether they were answered and how long the answer was, since it can contain secrets.
+
+### Known limits
+
+- An update that fails is tried again each time the schedule comes round, with a short outage each time. Set such a container to check only until the image is fixed.
+- A container that starts to fail more than 5 seconds after its update is not put back.
+- When the clocks go back, a job set for the repeated hour runs twice. When they go forward, one set for the skipped hour does not run that day.
+- A container that is on several networks keeps the MAC addresses it had on all but the first, including those Docker generated.
+- An update keeps the container's hostname. If you set none, that is the short ID of the first container.
+- An image whose tag was given to a new local build cannot be updated: Docker may no longer have the details of the old image. Recreate the container once.
+- A registry without TLS has to be allowed first. Set `REGCTL_CONFIG=/config/regctl.json` on the agent and run `docker exec dockwatch-agent regctl registry set --tls disabled <host:port>`.
+- Pruning does not know of an update that the primary is doing by hand.
 
 ## Slow operations
 
 The primary waits `remoteServerTimeout` seconds (20 by default) for each call, then reports a failure. Raise it on the primary if pulls or stops on an agent host take longer. The agent still finishes what it started, and holds a create until the pull of its image is done.
+
+## Upgrading from 2.0
+
+The database needs no changes. Read [the warning above](#scheduled-jobs) first: saved settings start to act.
 
 ## Upgrading from 1.x
 
@@ -44,7 +113,7 @@ Version 2.0 is a breaking release. Stop the 1.x container and **back up `/config
 
 - Results now have upstream's shapes (mostly Docker CLI output), so scripts that parsed 1.x responses need changes.
 - `dockerAPI/container/create` only previews. It no longer recreates the container.
-- Database tables follow upstream. Containers, groups and servers are kept. Notification links are not converted; the old tables remain as `legacy_*`.
+- Database tables follow upstream. Containers, groups and servers are kept. Notification links are not converted, so add them again in Dockwatch; the old tables remain as `legacy_*`.
 - The agent's own entry in the server list takes its API key from `DOCKWATCH_API_KEY`.
 
 ## Quick Start
@@ -59,6 +128,7 @@ docker run -d \
   --name dockwatch-agent \
   -p 9999:9999 \
   -v /var/run/docker.sock:/var/run/docker.sock \
+  -v dockwatch-config:/config \
   -e DOCKWATCH_API_KEY=your_secure_api_key \
   lusky3/dockwatch-agent:latest
 
@@ -67,6 +137,7 @@ docker run -d \
   --name dockwatch-agent \
   -p 9999:9999 \
   -v /var/run/docker.sock:/var/run/docker.sock \
+  -v dockwatch-config:/config \
   -e DOCKWATCH_API_KEY=your_secure_api_key \
   ghcr.io/lusky3/dockwatch-agent:latest
 ```
@@ -86,6 +157,7 @@ services:
       - dockwatch-config:/config
     environment:
       - DOCKWATCH_API_KEY=your_secure_api_key
+      - TZ=Etc/UTC
 
 volumes:
   dockwatch-config:
@@ -129,9 +201,10 @@ volumes:
 | `CONFIG_PATH` | `./config` | Directory for JSON config files |
 | `LOG_PATH` | `./config/logs` | Directory for log files |
 | `DOCKER_HOST` | unset (local socket) | Docker daemon to manage, such as `tcp://socket-proxy:2375` |
+| `TZ` | `UTC` | Time zone of the schedules, such as `Europe/Berlin` |
 | `DOCKER_CONFIG` | `/config/.docker` in the image | Where registry logins are kept |
 
-Running outside the image needs the `docker` CLI with the Compose plugin on `PATH`.
+Running outside the image needs the `docker` CLI with the Compose plugin and [`regctl`](https://github.com/regclient/regclient) on `PATH`.
 
 The Docker image maps all persistent data to `/config` via a volume.
 

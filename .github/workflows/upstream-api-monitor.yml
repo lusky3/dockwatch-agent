@@ -227,3 +227,15 @@ jobs:
               --body-file /tmp/issue-body.md
             echo "Created new issue"
           fi
+
+      # Last, so that the change is reported first. The baseline step may have
+      # switched branches, so this uses the files of the commit checked out.
+      - name: Check for upstream routes and jobs the agent does not know
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          git checkout --quiet "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/upstream"
+          curl -fsSL https://codeload.github.com/Notifiarr/dockwatch/tar.gz/refs/heads/main \
+            | tar xz -C "$RUNNER_TEMP/upstream" --strip-components=1
+          bash tests/contract/completeness.sh "$RUNNER_TEMP/upstream"
