@@ -106,6 +106,9 @@ const image = (entry) => `${text(entry.cr)} (${imageSize(entry.size)})`;
 
 const LEVELS = ['Critical', 'High', 'Medium', 'Low', 'Unknown'];
 
+/** What a health alert says happened, `restarted` being the epoch of a restart or nothing. */
+const healthOutcome = (restarted) => (Number(restarted) > 0 ? `Restarted at ${clock(new Date(restarted * 1000))}` : 'Unhealthy');
+
 /*
  * The parts both builders share take `esc`, which makes a piece of plain text
  * safe for the platform: values and the words around them, never markup.
@@ -195,7 +198,7 @@ function buildTelegramMessage(payload, test = false) {
     const heading = (title) => `${APP_NAME}: ${title}\n${server}`;
     const builders = {
         test: () => `${APP_NAME}: Test\n\n${esc(payload.message)}\n\n`,
-        health: () => `${heading('Health')}\n*${esc(payload.container)}* → Restarted at ${esc(clock())}\n\n`,
+        health: () => `${heading('Health')}\n*${esc(payload.container)}* → ${esc(healthOutcome(payload.restarted))}\n\n`,
         prune: () => `${heading('Pruned')}\n`
             + list('*Networks:*', payload.network, String)
             + list('*Volumes:*', payload.volume, (v) => truncateMiddle(String(v), 20))
@@ -245,7 +248,7 @@ function buildMattermostMessage(payload, test = false) {
     const warning = (title) => `##### :warning: ${APP_NAME}: ${title}\n${server}`;
     const builders = {
         test: () => `##### ${APP_NAME}: Test\n\n${text(payload.message)}\n\n`,
-        health: () => `${heading('Health')}\n*${text(payload.container)}* → Restarted at ${clock()}\n\n`,
+        health: () => `${heading('Health')}\n*${text(payload.container)}* → ${healthOutcome(payload.restarted)}\n\n`,
         prune: () => table(`${heading('Pruned')}\n`, 'Pruned', [
             ...row('Networks', payload.network),
             ...row('Volumes', each(payload.volume, (v) => truncateMiddle(String(v), 20))),

@@ -114,6 +114,52 @@ describe('refreshDependencies with a previous file', () => {
     });
 });
 
+describe('containers set aside by an update', () => {
+    beforeEach(() => actions._setRetryDelay(1));
+    const stopped = (row) => ({ ...row, State: { Running: false } });
+    const aside = stopped(container('b', 'app-dwa-old', `container:${id('a')}`));
+
+    it('are not recorded as dependents, nor restarted with the parent', async () => {
+        t.docker(host(container('a', 'vpn'), aside, container('c', 'app', `container:${id('a')}`)));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('a'), containers: ['app'] } });
+        await actions.restartWithDependencies('vpn');
+        expect(t.args().filter((a) => a[1] === 'restart' || a[1] === 'start').map((a) => a.at(-1))).toEqual(['vpn', 'app']);
+    });
+
+    it('are not carried over from an earlier file', async () => {
+        t.fileStore.writeJsonFile('dependency', { vpn: { id: id('a'), containers: ['app-dwa-old'] } });
+        t.docker(host(stopped(container('b', 'app-dwa-old', `container:${id('f')}`))));
+        expect(await actions.refreshDependencies()).toEqual({});
+    });
+
+    // The parent's dependents still point at the old one's ID
+    const OLD_PARENT = stopped(container('a', 'vpn-dwa-old'));
+    const DEP = container('c', 'app', `container:${id('a')}`);
+
+    it.each([
+        ['no new one yet', [], id('a')],
+        ['a new one', [container('e', 'vpn')], id('e')],
+    ])('keep their dependents under the real name, with %s', async (_, others, parentId) => {
+        t.docker(host(OLD_PARENT, DEP, ...others));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: parentId, containers: ['app'] } });
+    });
+
+    it('do not lose the dependent once the update is undone', async () => {
+        t.docker(host(OLD_PARENT, DEP));
+        await actions.refreshDependencies();
+        t.docker(host(container('a', 'vpn'), DEP));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('a'), containers: ['app'] } });
+    });
+
+    it('do not lose the dependent once the update is finished', async () => {
+        t.docker(host(OLD_PARENT, DEP));
+        await actions.refreshDependencies();
+        // The old parent has gone, and the dependent was not recreated
+        t.docker(host(container('e', 'vpn'), DEP));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('e'), containers: ['app'] } });
+    });
+});
+
 describe('restartWithDependencies', () => {
     beforeEach(() => actions._setRetryDelay(1));
     const changes = () => t.args().filter((a) => a[0] === 'container' && a[1] !== 'inspect').map((a) => `${a[1]} ${a.at(-1)}`);

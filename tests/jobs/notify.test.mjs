@@ -277,7 +277,7 @@ describe('message text', () => {
         ['memHigh', { event: 'usage', mem: [{ container: 'web', usage: 81.5 }], memThreshold: '80' },
             lines('Dockwatch: High usage', escaped, '', String.raw`*Memory* \(\>\= 80%\):`, String.raw`\- web → 81\.5%`, '', ''),
             lines('##### :warning: Dockwatch: High usage', 'Server: _node-a_', '', '*Memory* (>= 80%):', '- web → 81.5%', '', '')],
-        ['health', { event: 'health', container: 'web', restarted: 1 },
+        ['health', { event: 'health', container: 'web', restarted: new Date(2026, 0, 5, 15, 5).getTime() / 1000 },
             lines('Dockwatch: Health', escaped, '', '*web* → Restarted at 3:05 PM', '', ''),
             lines('##### Dockwatch: Health', 'Server: _node-a_', '', '*web* → Restarted at 3:05 PM', '', '')],
         ['security', { event: 'security', containers: 2, critical: 1, high: 0 },
@@ -331,7 +331,7 @@ describe('message text', () => {
     });
 
     it('leaves the server line off Telegram without a name, as an empty italic is rejected', () => {
-        expect(buildTelegramMessage({ event: 'health', container: 'web' })).toBe(lines('Dockwatch: Health', '', '*web* → Restarted at 3:05 PM', '', ''));
+        expect(buildTelegramMessage({ event: 'health', container: 'web' })).toBe(lines('Dockwatch: Health', '', '*web* → Unhealthy', '', ''));
     });
 
     it('drops the values PHP calls empty', () => {
@@ -444,5 +444,24 @@ describe('jobs', () => {
     it.each([{ notifications: 5 }, { notifications: [null] }])('is not failed by %j', async (result) => {
         JOBS.push(job(result));
         expect(await runJob('a')).toBe('ran');
+    });
+});
+
+describe('the health message', () => {
+    const { buildTelegramMessage, buildMattermostMessage } = require('../../utils/notify/messages.js');
+    const builders = [['Telegram', buildTelegramMessage], ['Mattermost', buildMattermostMessage]];
+    const health = (restarted) => ({ event: 'health', container: 'web', ...(restarted !== undefined && { restarted }) });
+
+    it.each(builders)('%s gives the time of the restart, not of the message', (_, build) => {
+        const restarted = new Date(2026, 0, 5, 3, 7).getTime() / 1000;
+        expect(build(health(restarted))).toContain('*web* → Restarted at 3:07 AM');
+    });
+
+    it.each(builders)('%s claims no restart when there was none', (_, build) => {
+        for (const restarted of [undefined, 0]) {
+            const message = build(health(restarted));
+            expect(message).toContain('*web* → Unhealthy');
+            expect(message).not.toContain('Restarted');
+        }
     });
 });

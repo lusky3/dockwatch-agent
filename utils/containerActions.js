@@ -11,6 +11,12 @@ const { truthy } = require('../middleware/params');
 
 const ACTION_TIMEOUT_MS = 150_000;
 
+// An update sets the old container aside under this name until it succeeds. It
+// shares volumes with its replacement, so it is no dependent to restart.
+const SUFFIX = '-dwa-old';
+const isAside = (name) => String(name).endsWith(SUFFIX);
+const realName = (name) => (isAside(name) ? name.slice(0, -SUFFIX.length) : name);
+
 const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
 // A primary stops waiting after its remoteServerTimeout and sends the next step
@@ -116,6 +122,7 @@ async function refreshDependencies() {
     };
 
     for (const { id, name } of listed) {
+        if (isAside(name)) continue;
         const row = rowById.get(id);
         // Nothing is known of it, so nothing is changed
         if (!row) {
@@ -125,8 +132,13 @@ async function refreshDependencies() {
         const mode = String(row.HostConfig?.NetworkMode || '');
         if (!mode.startsWith('container:')) continue;
         const parent = findParent(mode.slice('container:'.length), listed);
-        if (parent) link(parent.name, parent.id, name);
-        else keep(name);
+        if (!parent) {
+            keep(name);
+            continue;
+        }
+        // A parent set aside is still the one its dependents belong to, by its real name
+        const real = realName(parent.name);
+        link(real, listed.find((c) => c.name === real)?.id ?? parent.id, name);
     }
 
     const dependencies = Object.fromEntries(parents);
@@ -196,7 +208,7 @@ async function restartWithDependencies(name) {
     try {
         const error = await inOrder(name, () => restart(name));
         results.push({ name, ok: !error, error });
-        const dependents = dependencies[name]?.containers || [];
+        const dependents = (dependencies[name]?.containers || []).filter((dependent) => !isAside(dependent));
         if (!dependents.length) return results;
 
         let reason = error && `not restarted, because ${name} was not`;
@@ -219,6 +231,6 @@ async function restartWithDependencies(name) {
 const _setRetryDelay = (ms) => { retryDelayMs = ms; };
 
 module.exports = {
-    findParent, isUp, _setRetryDelay,
+    SUFFIX, findParent, isUp, _setRetryDelay,
     ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
 };

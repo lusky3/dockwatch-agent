@@ -11,7 +11,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp,
+    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp,
 } = require('../utils/containerActions');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR } = require('../utils/fileStore');
@@ -20,7 +20,6 @@ const withoutImageDefaults = require('../utils/imageDefaults');
 const { protectedReason, updateHold } = require('../utils/safety');
 const { getSettings, getContainerRow } = require('../utils/settings');
 
-const SUFFIX = '-dwa-old';
 const DAY_MS = 86_400_000;
 const PULL_TIMEOUT_MS = 15 * 60_000;
 const JOURNAL = path.join(CONFIG_DIR, 'update-journal.json');

@@ -160,6 +160,7 @@ describe('containers left alone', () => {
         expect(await duringUpdate(...answers)).toEqual({ notifications: [] });
         expect(restarts()).toEqual([]);
         expect(stored()).toEqual({ [md5('web')]: earlier });
+        expect(logged()).toContain('web: skipped, it is being updated');
     });
 
     it('keeps the entry of one an update has taken off the list', async () => {
@@ -175,6 +176,75 @@ describe('containers left alone', () => {
         expect(restarts()).toEqual([]);
         expect(stored()).toEqual({});
     });
+});
+
+describe('a parent with dependents', () => {
+    const parent = () => add('vpn');
+    const dependent = (name, vpn, fields = {}) => add(name, { status: null, network: `container:${vpn.Id}`, ...fields });
+    const updating = async (...names) => {
+        const spy = vi.spyOn(update, 'replacing').mockReturnValue(new Set(names));
+        try {
+            return await job();
+        } finally {
+            spy.mockRestore();
+        }
+    };
+
+    it('does not start a dependent set aside by an earlier update', async () => {
+        const vpn = parent();
+        dependent('app', vpn);
+        dependent('app-dwa-old', vpn, { running: false });
+        await job();
+        expect(restarts()).toEqual(['vpn', 'app']);
+        expect(host.state()['app-dwa-old']).toBe(false);
+    });
+
+    it.each([
+        ['under its own name', ['app']],
+        ['set aside, the new one not yet created', ['app-dwa-old']],
+        ['set aside, the new one created', ['app-dwa-old', 'app']],
+    ])('is not restarted while a dependent is being updated, %s', async (_, names) => {
+        const vpn = parent();
+        for (const name of names) dependent(name, vpn, { running: false });
+        expect(await updating('app')).toEqual({ notifications: [alert('vpn', 0)] });
+        expect(restarts()).toEqual([]);
+        expect(stored()[md5('vpn')]).toMatchObject({ restart: 0 });
+        expect(logged()).toContain('vpn: not restarted, app, which uses its network, is being updated');
+        expect(logged()).toContain('app: skipped, it is being updated');
+    });
+
+    it('is restarted while an unrelated container is being updated', async () => {
+        parent();
+        add('app', { status: null });
+        await updating('app');
+        expect(restarts()).toEqual(['vpn']);
+    });
+});
+
+describe('just before a restart', () => {
+    it.each([
+        ['has recovered', () => setHealth('web', 'healthy')],
+        ['is starting', () => setHealth('web', 'starting')],
+        ['has stopped', () => { host.find('web').State.Running = false; }],
+        ['has gone', () => { host.containers.length = 0; }],
+    ])('leaves alone a container that %s', async (_, change) => {
+        add('web');
+        const spy = vi.spyOn(update, 'stopBlocker').mockImplementationOnce(async () => { change(); return null; });
+        try {
+            expect(await job()).toEqual({ notifications: [] });
+        } finally {
+            spy.mockRestore();
+        }
+        expect(restarts()).toEqual([]);
+        expect(stored()).toEqual({});
+        expect(logged()).toContain('web: no longer running and unhealthy');
+    });
+});
+
+it('logs an alert that is not sent', async () => {
+    add('web', { row: { disableNotifications: 1 } });
+    await job();
+    expect(logged()).toContain('web: no notification, they are off for it');
 });
 
 describe('entries', () => {
