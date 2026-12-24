@@ -10,6 +10,7 @@ const params = require('./middleware/params');
 const redactUrl = require('./utils/redactUrl');
 const getDb = require('./utils/database');
 const schedule = require('./utils/schedule');
+const { recover } = require('./jobs/update');
 require('./jobs');
 
 const app = express();
@@ -144,7 +145,8 @@ app.listen(PORT, (error) => {
         return;
     }
     console.log(`Dockwatch Agent listening on port ${PORT}`);
-    if (require.main === module) schedule.start();
+    // First, so that no job sees a container an update left set aside. It never rejects.
+    if (require.main === module) recover(schedule.logger('pulls')).then(() => schedule.start());
 });
 
 module.exports = app;

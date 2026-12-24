@@ -158,5 +158,5 @@ async function restartWithDependencies(name) {
 }
 
 module.exports = {
-    inOrder, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
+    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
 };

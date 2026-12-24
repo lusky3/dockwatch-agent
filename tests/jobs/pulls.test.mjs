@@ -1,0 +1,369 @@
+import { createRequire } from 'module';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadApp } from '../helpers/app.mjs';
+import { fakeHost, id, sha } from '../helpers/host.mjs';
+
+const require = createRequire(import.meta.url);
+const t = loadApp();
+const update = require('../../jobs/update.js');
+const pulls = require('../../jobs/pulls.js');
+const registry = require('../../utils/registry.js');
+const { JOBS, SCHEDULES } = require('../../utils/schedule.js');
+const { getContainerRow } = require('../../utils/settings.js');
+
+const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
+const OLD = sha('1');
+const NEW = sha('2');
+const LOCAL = sha('a');
+const REMOTE = sha('b');
+const JOURNAL = path.join(t.dir, 'update-journal.json');
+
+const log = vi.fn();
+const logged = () => log.mock.calls.flat().join('\n');
+const at = (hour, minute) => new Date(2026, 0, 5, hour, minute);
+const NOW = at(2, 0);
+const run = (now = NOW, settings = {}) => pulls.run({ now, settings, log });
+
+let host;
+/** What the registry answers per image: {digest, created} or {error}. */
+let answers;
+let asked;
+
+const addRow = (name, fields = {}) => {
+    const row = { hash: md5(name), updates: 1, frequency: '0 2 * * *', minAge: 0, autoRestart: 0, autoRestartFrequency: '0 2 * * *', disableNotifications: 0, ...fields };
+    t.getDb().prepare(`INSERT INTO containers (${Object.keys(row)}) VALUES (${Object.keys(row).map((k) => `@${k}`)})`).run(row);
+};
+/** A container with an update waiting at the registry. */
+function outdated(name, { image = `${name}:1`, char = 'a', imageId = OLD, ...fields } = {}, row = {}) {
+    host.tags[image] ??= imageId;
+    host.remote[image] = NEW;
+    answers[image] ??= { digest: REMOTE, days: 30 };
+    addRow(name, row);
+    return host.add(name, { id: id(char), image, imageId, ...fields });
+}
+const pullFile = () => t.fileStore.readJsonFile('pull');
+const replaced = (name) => Boolean(host.find(name).isNew);
+const available = (...entries) => ({ trigger: 'updates', payload: { event: 'updates', available: entries } });
+
+beforeEach(() => {
+    t.reset();
+    log.mockClear();
+    fs.rmSync(JOURNAL, { force: true });
+    t.fileStore.writeJsonFile('dependency', {});
+    t.fileStore.writeJsonFile('pull', {});
+    t.getDb().prepare('DELETE FROM containers').run();
+    update._setDelay(1);
+    pulls._reset();
+    host = fakeHost(t);
+    answers = {};
+    asked = [];
+    host.image(OLD, { RepoDigests: [`app@${LOCAL}`], Config: { Labels: { 'org.opencontainers.image.version': '1.0' } } });
+    host.image(NEW, { RepoDigests: [`app@${REMOTE}`], Config: { Labels: { 'org.opencontainers.image.version': '2.0' } } });
+    registry._setExec((file, args, opts, callback) => {
+        const ref = args.at(-1);
+        asked.push(args);
+        const answer = answers[ref] ?? answers[Object.keys(answers).find((image) => ref.startsWith(`${image.split(':')[0]}@`))];
+        if (!answer || answer.error) return callback(Object.assign(new Error('failed'), { code: 1 }), 'x', answer?.error ?? 'not found');
+        if (args[1] === 'digest') return callback(null, answer.digest, '');
+        if (answer.days === undefined) return callback(null, 'no config', '');
+        return callback(null, JSON.stringify({ created: new Date(Date.now() - answer.days * 86_400_000 - 1000) }), '');
+    });
+});
+afterAll(() => registry._setExec());
+
+it('is registered with the scheduler', () => {
+    expect(JOBS.find((job) => job.name === 'pulls')).toMatchObject({ ...SCHEDULES.pulls, run: pulls.run });
+});
+
+describe('checking for updates', () => {
+    it('updates an outdated container and reports it under its own trigger', async () => {
+        outdated('web');
+        expect(await run()).toEqual({ notifications: [{ trigger: 'updated', payload: { event: 'updates', updated: [{
+            container: 'web', image: 'library/web:1',
+            pre: { digest: 'a'.repeat(64), version: '1.0' }, post: { digest: 'b'.repeat(64), version: '2.0' },
+        }] } }] });
+        expect(replaced('web')).toBe(true);
+        expect(pullFile()).toEqual({ [md5('web')]: { checked: expect.any(Number), name: 'web', regctlDigest: REMOTE, imageDigest: REMOTE } });
+        expect(pullFile()[md5('web')].checked).toBeLessThan(1e11);
+    });
+
+    it('leaves an up to date container alone', async () => {
+        outdated('web');
+        answers['web:1'].digest = LOCAL;
+        host.images[OLD].RepoDigests = [`app@${sha('c')}`, `mirror/app@${LOCAL}`, `other/app@${sha('d')}`];
+        expect(await run()).toEqual({ notifications: [] });
+        expect(host.changes()).toEqual([]);
+        expect(pullFile()[md5('web')]).toMatchObject({ regctlDigest: LOCAL, imageDigest: LOCAL });
+    });
+
+    it('only notifies with updates: 2', async () => {
+        outdated('web', {}, { updates: 2 });
+        expect(await run()).toEqual({ notifications: [available({ container: 'web', minAge: 0, age: 30 })] });
+        expect(host.changes()).toEqual([]);
+        expect(pullFile()[md5('web')]).toMatchObject({ regctlDigest: REMOTE, imageDigest: LOCAL });
+    });
+
+    it('only writes the pull file with updates: 3', async () => {
+        outdated('web', {}, { updates: 3 });
+        expect(await run()).toEqual({ notifications: [] });
+        expect(host.changes()).toEqual([]);
+        expect(pullFile()[md5('web')]).toBeDefined();
+    });
+
+    it('does nothing with updates: 0', async () => {
+        outdated('web', {}, { updates: 0 });
+        expect(await run()).toEqual({ notifications: [] });
+        expect(asked).toEqual([]);
+    });
+
+    it('reports updated and available containers separately, and none that are muted', async () => {
+        outdated('web');
+        outdated('db', { char: 'b' }, { updates: 2 });
+        outdated('quiet', { char: 'c' }, { updates: 2, disableNotifications: 1 });
+        outdated('silent', { char: 'd' }, { disableNotifications: 1 });
+        const { notifications } = await run();
+        expect(notifications.map((n) => [n.trigger, Object.keys(n.payload), Object.values(n.payload)[1].map((c) => c.container)]))
+            .toEqual([['updated', ['event', 'updated'], ['web']], ['updates', ['event', 'available'], ['db']]]);
+        expect(replaced('silent')).toBe(true);
+    });
+
+    it('updates every container of an updated image, asking the registry once', async () => {
+        outdated('one', { image: 'app:1' });
+        outdated('two', { image: 'app:1', char: 'b' });
+        await run();
+        expect([replaced('one'), replaced('two')]).toEqual([true, true]);
+        expect(asked.filter((args) => args[1] === 'digest')).toHaveLength(1);
+        expect(host.images[OLD]).toBeUndefined();
+    });
+
+    // The containerd image store drops the digest of an image that lost its tag
+    it('updates a container whose image lost its digest to a newer pull', async () => {
+        outdated('web');
+        host.images[OLD].RepoDigests = [];
+        host.tags['web:1'] = NEW;
+        await run();
+        expect(replaced('web')).toBe(true);
+    });
+
+    it.each([
+        ['built locally', () => { host.images[OLD].RepoDigests = []; }],
+        ['given by its ID', () => { host.find('web').Config.Image = OLD; }],
+    ])('skips an image %s', async (_, change) => {
+        outdated('web');
+        change();
+        expect(await run()).toEqual({ notifications: [] });
+        expect(asked).toEqual([]);
+        expect(host.changes()).toEqual([]);
+        expect(pullFile()).toEqual({});
+    });
+
+    it('changes nothing when the registry rejects, and logs the image without the login', async () => {
+        const before = { [md5('web')]: { checked: 1, name: 'web', regctlDigest: LOCAL, imageDigest: LOCAL } };
+        t.fileStore.writeJsonFile('pull', before);
+        outdated('web');
+        answers['web:1'] = { error: 'unauthorized https://me:hunter2@host/' };
+        expect(await run()).toEqual({ notifications: [] });
+        expect(pullFile()).toEqual(before);
+        expect(host.changes()).toEqual([]);
+        expect(logged()).toContain('web:1');
+        expect(logged()).not.toContain('hunter2');
+    });
+
+    it('keeps what others wrote to the pull file', async () => {
+        t.fileStore.writeJsonFile('pull', { other: { name: 'other' } });
+        outdated('web');
+        await run();
+        expect(Object.keys(pullFile())).toEqual(['other', md5('web')]);
+    });
+
+    it.each(['[]', '"x"', 'null'])('replaces a pull file of %s', async (contents) => {
+        t.fileStore.writeJsonFile('pull', contents);
+        outdated('web', {}, { updates: 3 });
+        await run();
+        expect(Object.keys(pullFile())).toEqual([md5('web')]);
+    });
+});
+
+describe('an automatic update that is only reported', () => {
+    const expectOnlyReported = async (settings, age = 30, minAge = 0) => {
+        expect(await run(NOW, settings)).toEqual({ notifications: [available({ container: 'web', minAge, age })] });
+        expect(host.changes()).toEqual([]);
+        expect(pullFile()[md5('web')]).toMatchObject({ regctlDigest: REMOTE, imageDigest: LOCAL });
+    };
+
+    it('below the minimum age', async () => {
+        outdated('web', {}, { minAge: 7 });
+        answers['web:1'].days = 2;
+        await expectOnlyReported({}, 2, 7);
+    });
+
+    it('is applied at the minimum age', async () => {
+        outdated('web', {}, { minAge: 7 });
+        answers['web:1'].days = 7;
+        await run();
+        expect(replaced('web')).toBe(true);
+    });
+
+    it('when a minimum age is set and the age is not known', async () => {
+        outdated('web', {}, { minAge: 7 });
+        delete answers['web:1'].days;
+        await expectOnlyReported({}, 0, 7);
+    });
+
+    it('for the skip list, unless overridden', async () => {
+        outdated('web', { image: 'nginx:1' });
+        await expectOnlyReported({});
+        pulls._reset();
+        await run(NOW, { overrideBlacklist: '1' });
+        expect(replaced('web')).toBe(true);
+    });
+
+    it('for a dockwatch image, even with the skip list overridden', async () => {
+        outdated('web', { image: 'ghcr.io/notifiarr/dockwatch:main' });
+        await expectOnlyReported({ overrideBlacklist: '1' });
+    });
+
+    it('for the agent itself, even with the skip list overridden', async () => {
+        outdated('web', { labels: { 'org.opencontainers.image.title': 'Dockwatch Agent' } }, { autoRestart: 1 });
+        await expectOnlyReported({ overrideBlacklist: '1' });
+    });
+
+    it('for an AutoRemove container', async () => {
+        outdated('web', { AutoRemove: true });
+        await expectOnlyReported({});
+    });
+
+    it('when a dependent is an AutoRemove container', async () => {
+        outdated('web');
+        host.add('dep', { id: id('d'), network: `container:${id('a')}`, AutoRemove: true });
+        await expectOnlyReported({});
+    });
+
+    it('when the update fails, with the old container running again', async () => {
+        outdated('web');
+        host.crashing.add('web');
+        expect(await run()).toEqual({ notifications: [available({ container: 'web', minAge: 0, age: 30 })] });
+        expect(host.find('web')).toMatchObject({ Id: id('a'), State: { Running: true } });
+        expect(pullFile()[md5('web')]).toMatchObject({ regctlDigest: REMOTE, imageDigest: LOCAL });
+        expect(logged()).toContain('did not stay up');
+    });
+});
+
+describe('schedules', () => {
+    it('does nothing for a container that is not due, but marks it as seen, in seconds', async () => {
+        outdated('web', {}, { frequency: '0 3 * * *' });
+        addRow('gone');
+        await run();
+        expect(asked).toEqual([]);
+        expect(getContainerRow('web').lastUpdateCronTime).toBe(NOW.getTime() / 1000);
+        expect(getContainerRow('gone').lastUpdateCronTime).toBe(0);
+    });
+
+    it('skips a row with an unreadable frequency, logged once, while another updates', async () => {
+        outdated('web', {}, { frequency: 'nope' });
+        outdated('db', { char: 'b' });
+        await run();
+        expect([replaced('web'), replaced('db')]).toEqual([false, true]);
+        await run(at(2, 1));
+        expect(log.mock.calls.flat().filter((line) => line.includes('nope'))).toEqual([expect.stringContaining('web')]);
+    });
+
+    it('catches up on minutes missed since the last run, once', async () => {
+        outdated('web', {}, { updates: 2, frequency: '5 2 * * *' });
+        await run(at(2, 4));
+        expect(asked).toEqual([]);
+        expect((await run(at(2, 30))).notifications).toHaveLength(1);
+        expect((await run(at(2, 31))).notifications).toHaveLength(0);
+    });
+
+    it('looks only at the current minute on the first run', async () => {
+        outdated('web', {}, { frequency: '59 1 * * *' });
+        await run();
+        expect(asked).toEqual([]);
+    });
+
+    it('looks back an hour at most', async () => {
+        outdated('web', {}, { updates: 2, frequency: '5 2 * * *' });
+        await run(at(2, 4));
+        await run(at(3, 5));
+        expect(asked).toEqual([]);
+    });
+
+    it('looks at the current minute after the clock was set back', async () => {
+        outdated('web', {}, { updates: 2 });
+        await run(at(5, 0));
+        expect((await run(NOW)).notifications).toHaveLength(1);
+    });
+
+    it('rejects, changes nothing and keeps the schedule when Docker is away', async () => {
+        outdated('web', {}, { updates: 2, frequency: '1 2 * * *' });
+        await run();
+        host.down = true;
+        await expect(run(at(2, 1))).rejects.toThrow('Cannot connect');
+        expect(getContainerRow('web').lastUpdateCronTime).toBe(NOW.getTime() / 1000);
+        host.down = false;
+        expect((await run(at(2, 2))).notifications).toHaveLength(1);
+    });
+
+    it('carries on when one container fails to be read', async () => {
+        outdated('web');
+        outdated('db', { char: 'b' });
+        host.fail = (args) => args[1] === 'inspect' && args[2] === 'web' && 'daemon error';
+        await run();
+        expect(replaced('db')).toBe(true);
+        expect(logged()).toContain('daemon error');
+    });
+
+    it('first finishes an update that was cut off', async () => {
+        host.add('web-dwa-old', { id: id('a'), running: false });
+        fs.writeFileSync(JOURNAL, JSON.stringify({ web: { committed: false, containers: [{ name: 'web', id: id('a'), wasRunning: true }] } }));
+        await run();
+        expect(host.state()).toEqual({ web: true });
+    });
+});
+
+describe('scheduled restarts', () => {
+    const restart = { autoRestart: 1, updates: 0 };
+
+    it('restarts a container and its dependents at its cron only', async () => {
+        outdated('web', {}, { ...restart, autoRestartFrequency: '30 4 * * *' });
+        host.add('dep', { id: id('d'), network: `container:${id('a')}` });
+        await run();
+        expect(host.changes()).toEqual([]);
+        await run(at(4, 30));
+        pulls._reset();
+        await run(at(4, 30));
+        expect(host.changes().slice(0, 4).map((a) => `${a[1]} ${a.at(-1)}`)).toEqual(['stop web', 'start web', 'stop dep', 'start dep']);
+    });
+
+    it('does not restart without autoRestart', async () => {
+        outdated('web', {}, { updates: 0 });
+        await run();
+        expect(host.changes()).toEqual([]);
+    });
+
+    it('logs a restart that fails', async () => {
+        outdated('web', {}, restart);
+        host.fail = (args) => args[1] === 'start' && 'port in use';
+        await run();
+        expect(logged()).toContain('port in use');
+    });
+
+    it.each([['the agent', { labels: { 'org.opencontainers.image.title': 'Dockwatch Agent' } }], ['an AutoRemove container', { AutoRemove: true }]])(
+        'never restarts %s, nor its network parent', async (_, fields) => {
+            outdated('web', fields, restart);
+            outdated('vpn', { char: 'c' }, restart);
+            host.find('web').HostConfig.NetworkMode = `container:${id('c')}`;
+            await run(NOW, { overrideBlacklist: '1' });
+            expect(host.changes()).toEqual([]);
+            expect(logged()).toContain('must not be stopped');
+        });
+
+    it('still checks for updates when the restart schedule is unreadable', async () => {
+        outdated('web', {}, { autoRestart: 1, autoRestartFrequency: 'nope' });
+        await run();
+        expect(replaced('web')).toBe(true);
+    });
+});

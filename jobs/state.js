@@ -5,9 +5,10 @@ const getDb = require('../utils/database');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
 const { getExpandedProcessList } = require('../utils/processList');
 const { getContainerRow } = require('../utils/settings');
+const update = require('./update');
 
 // An update sets the old container aside under this name until it succeeds
-const isVisible = (container) => !String(container.Names).endsWith('-dwa-old');
+const isVisible = (container) => !String(container.Names).endsWith(update.SUFFIX);
 
 const percent = (value) => Number.parseFloat(value) || 0;
 
@@ -51,8 +52,8 @@ function highUsage(current, settings, muted) {
     return { cpu, mem };
 }
 
-function notificationsFor(previous, current, settings) {
-    const muted = (name) => Boolean(getContainerRow(name)?.disableNotifications);
+function notificationsFor(previous, current, busy, settings) {
+    const muted = (name) => busy.has(name) || Boolean(getContainerRow(name)?.disableNotifications);
     const { added, removed, stateChange } = stateChanges(previous, current, muted);
     const { cpu, mem } = highUsage(current, settings, muted);
     return [
@@ -69,18 +70,24 @@ async function run({ settings, log }) {
     const stored = readJsonFile('state');
     const previous = (Array.isArray(stored) ? stored : []).filter((c) => c?.Names && isVisible(c));
 
+    // An update can start or end while the list is read, so its names are asked for on both sides
+    const before = update.replacing();
     // Fresh, and rejects rather than answer in part, so nothing below sees a partial host
-    const current = (await getExpandedProcessList({ strict: true })).filter(isVisible);
+    const listed = (await getExpandedProcessList({ strict: true })).filter(isVisible);
+    const busy = new Set([...before, ...update.replacing()]);
     // As upstream: an empty list neither replaces the file nor reports removals
-    if (!current.length) {
+    if (!listed.length) {
         log('no containers listed, state not updated');
         return { notifications: [] };
     }
 
+    // A container being replaced comes and goes, so it keeps the entry it had
+    const current = [...listed.filter((c) => !busy.has(c.Names)), ...previous.filter((c) => busy.has(c.Names))];
+
     const known = new Set(previous.map((c) => c.Names));
     addRows(current.map((c) => c.Names).filter((name) => !known.has(name)), settings, log);
     // Nothing to compare with on the first run
-    const notifications = previous.length ? notificationsFor(previous, current, settings) : [];
+    const notifications = previous.length ? notificationsFor(previous, current, busy, settings) : [];
 
     // Last, so that a failure above is tried again on the next run
     writeJsonFile('state', current);

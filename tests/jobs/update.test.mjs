@@ -1,0 +1,637 @@
+import { createRequire } from 'module';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { loadApp } from '../helpers/app.mjs';
+import { fakeHost, id, sha } from '../helpers/host.mjs';
+
+const require = createRequire(import.meta.url);
+const t = loadApp();
+const update = require('../../jobs/update.js');
+const { inOrder } = require('../../utils/containerActions.js');
+
+const { replaceContainer, recover } = update;
+const OLD = sha('1');
+const NEW = sha('2');
+const JOURNAL = path.join(t.dir, 'update-journal.json');
+const journal = () => (fs.existsSync(JOURNAL) ? JSON.parse(fs.readFileSync(JOURNAL, 'utf8')) : null);
+const writeJournal = (contents) => fs.writeFileSync(JOURNAL, JSON.stringify(contents));
+
+const log = vi.fn();
+const logged = () => log.mock.calls.flat().join('\n');
+const replace = (name) => replaceContainer(name, { log });
+
+let host;
+beforeEach(() => {
+    t.reset();
+    log.mockClear();
+    fs.rmSync(JOURNAL, { force: true });
+    t.fileStore.writeJsonFile('dependency', {});
+    update._setDelay(1);
+    host = fakeHost(t);
+    host.image(OLD, { Config: { Labels: { 'org.opencontainers.image.version': '1.0' } } });
+    host.image(NEW, { Config: { Labels: {}, Env: ['PATH=/', 'VERSION=2.0'] } });
+    host.tags['app:1'] = OLD;
+    host.remote['app:1'] = NEW;
+});
+afterEach(() => { delete process.env.DOCKER_HOST; });
+
+const web = (fields) => host.add('web', { id: id('a'), ...fields });
+const withDependents = () => {
+    web();
+    host.add('dep', { id: id('b'), image: 'dep:1', imageId: sha('3'), network: `container:${id('a')}` });
+    host.add('idle', { id: id('c'), image: 'dep:1', imageId: sha('3'), network: `container:${id('a')}`, running: false });
+};
+
+const PULL = ['image', 'pull', 'app:1'];
+const STOP = ['container', 'stop', 'web'];
+const ASIDE = ['container', 'rename', 'web', 'web-dwa-old'];
+const CREATE = ['API create', 'web'];
+const START = ['container', 'start', 'web'];
+// By ID: Docker also reads a name as the start of an ID
+const REMOVE = ['container', 'rm', '-f', expect.stringMatching(/^(e+1|d+)$/)];
+const BACK = ['container', 'rename', 'web-dwa-old', 'web'];
+const DROP = ['container', 'rm', id('a')];
+
+describe('replaceContainer', () => {
+    it('pulls, sets the old container aside, creates, starts, then removes the old one and its image', async () => {
+        web();
+        expect(await replace('web')).toEqual({ status: 'updated', preVersion: '1.0', postVersion: '2.0' });
+        expect(host.changes()).toEqual([PULL, STOP, ASIDE, CREATE, START, DROP, ['image', 'rm', OLD]]);
+        expect(host.state()).toEqual({ web: true });
+        expect(host.find('web').Image).toBe(NEW);
+        expect(journal()).toBeNull();
+    });
+
+    it('honours the shutdown delay', async () => {
+        web();
+        const hash = crypto.createHash('md5').update('web').digest('hex');
+        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, 200)').run(hash);
+        await replace('web');
+        expect(host.changes()[1]).toEqual(['container', 'stop', '-t', '200', 'web']);
+        t.getDb().prepare('DELETE FROM containers').run();
+    });
+
+    it('leaves a stopped container stopped', async () => {
+        web({ running: false });
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.changes()).toEqual([PULL, ASIDE, CREATE, DROP, ['image', 'rm', OLD]]);
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('touches nothing when the pull gives the same image', async () => {
+        web();
+        host.remote['app:1'] = OLD;
+        expect((await replace('web')).status).toBe('unchanged');
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it.each([
+        ['the pull fails', (args) => args[1] === 'pull' && 'unauthorized'],
+        ['the pulled image cannot be inspected', (args) => args[1] === 'inspect' && args[2] === 'app:1' && 'No such image: app:1'],
+        ['the dependents cannot be listed', (args) => args[0] === 'ps' && 'Cannot connect'],
+    ])('touches nothing when %s', async (_, fail) => {
+        web();
+        host.fail = fail;
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual([PULL]);
+        expect(host.state()).toEqual({ web: true });
+        expect(journal()).toBeNull();
+    });
+
+    it('touches nothing when the journal cannot be written', async () => {
+        web();
+        fs.mkdirSync(`${JOURNAL}.tmp`);
+        try {
+            expect((await replace('web')).status).toBe('failed');
+        } finally {
+            fs.rmdirSync(`${JOURNAL}.tmp`);
+        }
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it('touches nothing when a container was set aside earlier', async () => {
+        web();
+        host.add('web-dwa-old', { id: id('d'), running: false });
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('web-dwa-old') });
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it('touches nothing when the container was recreated during the pull', async () => {
+        const row = web();
+        host.after = (args) => { if (args[1] === 'pull') row.Id = id('9'); };
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it('reports an unknown container', async () => {
+        expect((await replace('web')).status).toBe('failed');
+        expect((await replace('--all')).status).toBe('failed');
+        expect(host.changes()).toEqual([]);
+    });
+
+    it('goes by what is running after the pull', async () => {
+        const row = web();
+        host.after = (args) => { if (args[1] === 'pull') row.State.Running = false; };
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('keeps an old image that has another tag', async () => {
+        web();
+        host.images[OLD].RepoTags = ['app:keep'];
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.images[OLD]).toBeDefined();
+    });
+
+    it('is still an update when the old image cannot be removed', async () => {
+        web();
+        host.fail = (args) => args[0] === 'image' && args[1] === 'rm' && 'conflict';
+        expect((await replace('web')).status).toBe('updated');
+        expect(logged()).toContain('conflict');
+    });
+
+    it('waits for the steps already queued for the container', async () => {
+        web();
+        let release;
+        const held = inOrder('web', () => new Promise((resolve) => { release = resolve; }));
+        const done = replace('web');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(host.changes()).toEqual([]);
+        release();
+        await Promise.all([held, done]);
+        expect(host.state()).toEqual({ web: true });
+    });
+});
+
+describe('a failed replacement', () => {
+    const expectRestored = () => {
+        expect(host.state()).toEqual({ web: true });
+        expect(host.find('web').Id).toBe(id('a'));
+        expect(host.images[OLD]).toBeDefined();
+        expect(journal()).toBeNull();
+    };
+
+    it('puts the old container back when the create is rejected', async () => {
+        web();
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        expect(await replace('web')).toEqual({ status: 'failed', reason: 'invalid mount' });
+        expect(host.changes()).toEqual([PULL, STOP, ASIDE, CREATE, BACK, START]);
+        expectRestored();
+    });
+
+    it('puts the old container back when the start fails', async () => {
+        web();
+        host.fail = (args) => args[1] === 'start' && host.find('web').isNew && 'port is already allocated';
+        expect(await replace('web')).toEqual({ status: 'failed', reason: 'port is already allocated' });
+        expect(host.changes()).toEqual([PULL, STOP, ASIDE, CREATE, START, REMOVE, BACK, START]);
+        expectRestored();
+    });
+
+    it('puts the old container back when the new one does not stay up', async () => {
+        web();
+        host.crashing.add('web');
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('did not stay up') });
+        expect(host.changes()).toEqual([PULL, STOP, ASIDE, CREATE, START, REMOVE, BACK, START]);
+        expectRestored();
+    });
+
+    it('does not start the old container when it was stopped', async () => {
+        web({ running: false });
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        await replace('web');
+        expect(host.changes()).toEqual([PULL, ASIDE, CREATE, BACK]);
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    // The name still belongs to the old container here
+    it('never removes the old container when it could not be renamed', async () => {
+        web();
+        host.fail = (args) => args[1] === 'rename' && 'rename refused';
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual([PULL, STOP, ASIDE, START]);
+        expectRestored();
+    });
+
+    // With no container of that name, `docker inspect db` finds one whose ID starts with db
+    it('never touches a container whose ID starts with the name', async () => {
+        host.add('db', { id: id('a') });
+        host.add('other', { id: `db${'0'.repeat(62)}`, image: 'other:1', imageId: sha('3') });
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        expect((await replace('db')).status).toBe('failed');
+        expect(host.state()).toEqual({ db: true, other: true });
+        expect((await replace('d')).status).toBe('failed');
+        expect(host.changes().filter((a) => a[1] === 'pull')).toHaveLength(1);
+    });
+
+    it('waits for the stop grace period of the container', async () => {
+        web().Config.StopTimeout = 600;
+        await replace('web');
+        expect(t.calls.find((c) => c.args[1] === 'stop').opts.timeout).toBe(630_000);
+    });
+
+    it('starts a container that a failed stop has stopped', async () => {
+        const row = web();
+        host.fail = (args) => {
+            if (args[1] !== 'stop') return null;
+            row.State.Running = false;
+            return 'timed out';
+        };
+        expect((await replace('web')).status).toBe('failed');
+        expectRestored();
+    });
+
+    it('tries a failed start of the old container again', async () => {
+        web();
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        let failures = 1;
+        host.fail = (args) => (args[1] === 'start' && failures-- > 0 ? 'device busy' : null);
+        await replace('web');
+        expectRestored();
+    });
+
+    it('says so when the old container cannot be started', async () => {
+        web();
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        host.fail = (args) => args[1] === 'start' && 'device busy';
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('web is left stopped') });
+        expect(host.state()).toEqual({ web: false });
+        expect(journal()).toBeNull();
+    });
+
+    it('keeps the journal while Docker is away, and recover() then restores', async () => {
+        web();
+        host.onCreate = () => { host.down = true; throw new Error('connection reset'); };
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('not restored yet') });
+        expect(journal().web.containers).toEqual([{ name: 'web', id: id('a'), wasRunning: true }]);
+        expect(update.unfinished()).toBe(true);
+
+        host.down = false;
+        host.onCreate = () => {};
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.state()).toEqual({ 'web-dwa-old': false });
+
+        await recover(log);
+        expectRestored();
+        expect(update.unfinished()).toBe(false);
+    });
+
+    it('gives up on a create that does not answer', async () => {
+        web();
+        update._setDelay(1, 20);
+        host.onCreate = () => new Promise(() => {});
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('did not answer') });
+        expectRestored();
+    });
+
+    it('keeps the old container when it cannot be removed, for recover() to finish', async () => {
+        web();
+        host.fail = (args) => args[1] === 'rm' && args[0] === 'container' && 'device busy';
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.state()).toEqual({ web: true, 'web-dwa-old': false });
+        expect(host.images[OLD]).toBeDefined();
+        host.fail = () => null;
+        await recover(log);
+        expect(host.state()).toEqual({ web: true });
+        expect(journal()).toBeNull();
+    });
+
+    it('keeps logins in URLs out of the reason', async () => {
+        web();
+        host.fail = (args) => args[1] === 'pull' && 'Get "https://me:hunter2@host/v2/blob?token=abc": EOF';
+        const { reason } = await replace('web');
+        expect(reason).toContain('host/v2/blob');
+        expect(`${reason}${logged()}`).not.toMatch(/hunter2|abc/);
+    });
+});
+
+describe('containers using the network of the replaced one', () => {
+    it('recreates them on the new container, then removes the old ones', async () => {
+        withDependents();
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.changes()).toEqual([
+            PULL, STOP, ASIDE, CREATE, START,
+            ['container', 'stop', 'dep'], ['container', 'rename', 'dep', 'dep-dwa-old'], ['API create', 'dep'], ['container', 'start', 'dep'],
+            ['container', 'rename', 'idle', 'idle-dwa-old'], ['API create', 'idle'],
+            DROP, ['container', 'rm', id('b')], ['container', 'rm', id('c')],
+            ['image', 'rm', OLD],
+        ]);
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+        const parent = host.find('web').Id;
+        for (const name of ['dep', 'idle']) expect(host.find(name).HostConfig.NetworkMode).toBe(`container:${parent}`);
+        expect(t.fileStore.readJsonFile('dependency')).toEqual({ web: { id: parent, containers: ['dep', 'idle'] } });
+    });
+
+    it('follows a chain of them', async () => {
+        web();
+        host.add('dep', { id: id('b'), network: `container:${id('a')}` });
+        host.add('leaf', { id: id('c'), network: `container:${id('b')}` });
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.find('leaf').HostConfig.NetworkMode).toBe(`container:${host.find('dep').Id}`);
+        expect(host.state()).toEqual({ web: true, dep: true, leaf: true });
+    });
+
+    // The old one can only run on the network of the old parent
+    it.each([
+        ['is refused', () => { host.onCreate = (name) => { if (name === 'dep') throw new Error('invalid mount'); }; }],
+        ['does not stay up', () => host.crashing.add('dep')],
+    ])('puts everything back when a dependent %s', async (_, sabotage) => {
+        withDependents();
+        sabotage();
+        expect(await replace('web')).toMatchObject({ status: 'failed' });
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+        expect(['web', 'dep', 'idle'].map((name) => host.find(name).Id)).toEqual([id('a'), id('b'), id('c')]);
+        expect(host.changes()).toContainEqual(['container', 'rename', 'dep-dwa-old', 'dep']);
+        expect(journal()).toBeNull();
+    });
+
+    it('puts the others back when one cannot be yet, and recover() does the rest', async () => {
+        withDependents();
+        host.crashing.add('idle');
+        host.onCreate = (name) => { if (name === 'idle') throw new Error('invalid mount'); };
+        host.fail = (args) => args[1] === 'rename' && args[2] === 'dep-dwa-old' && 'daemon busy';
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('daemon busy') });
+        expect(host.state()).toEqual({ web: true, 'dep-dwa-old': false, idle: false });
+        host.fail = () => null;
+        await recover(log);
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+        expect(journal()).toBeNull();
+    });
+
+    it('removes the other old containers when one stays', async () => {
+        withDependents();
+        host.fail = (args) => args[0] === 'container' && args[1] === 'rm' && args[2] === id('a') && 'device busy';
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.state()).toEqual({ web: true, 'web-dwa-old': false, dep: true, idle: false });
+        expect(journal().web.committed).toBe(true);
+    });
+
+    it('restarts running dependents after putting the parent back, to rejoin its network', async () => {
+        withDependents();
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        await replace('web');
+        expect(host.changes()).toEqual([PULL, STOP, ASIDE, CREATE, BACK, START,
+            ['container', 'stop', 'dep'], ['container', 'start', 'dep']]);
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+    });
+});
+
+it('does not stop a dependent it could not start again on a stopped parent', async () => {
+    host.add('dep', { id: id('b'), network: `container:${id('a')}` });
+    web().State.Running = false;
+    host.onCreate = () => { throw new Error('invalid mount'); };
+    await replace('web');
+    expect(host.state()).toEqual({ dep: true, web: false });
+});
+
+describe('containers that must not be stopped', () => {
+    const SELF = { 'org.opencontainers.image.title': 'Dockwatch Agent' };
+    const swarm = { 'com.docker.swarm.service.id': 'x' };
+
+    it.each([['its own', { labels: SELF }], ['an AutoRemove', { AutoRemove: true }], ['a swarm', { labels: swarm }]])(
+        'refuses %s container, as itself and as a dependent', async (_, fields) => {
+            web(fields);
+            expect((await replace('web')).status).toBe('failed');
+            expect(await update.stopBlocker('web')).toEqual(expect.any(String));
+            host.containers.length = 0;
+            web();
+            host.add('dep', { id: id('b'), network: `container:${id('a')}`, ...fields });
+            expect((await replace('web')).status).toBe('failed');
+            expect(await update.stopBlocker('web')).toContain('dep');
+            expect(host.changes()).toEqual([PULL]);
+            expect(host.state()).toEqual({ web: true, dep: true });
+        });
+
+    it('refuses a container with the Docker socket when Docker is reached over the network', async () => {
+        web().Mounts = [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock' }];
+        expect(await update.stopBlocker('web')).toBeNull();
+        process.env.DOCKER_HOST = 'tcp://proxy:2375';
+        expect(await update.stopBlocker('web')).toContain('Docker');
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual([]);
+    });
+});
+
+describe('replacing()', () => {
+    it('names the group from before the stop until it is finished', async () => {
+        withDependents();
+        const seen = {};
+        host.after = (args) => { seen[args.slice(0, 2).join(' ')] = [...update.replacing()]; };
+        await replace('web');
+        expect(seen['image pull']).toEqual([]);
+        expect(seen['container stop']).toEqual(['web', 'dep', 'idle']);
+        expect(seen['container rm']).toEqual(['web', 'dep', 'idle']);
+        expect([...update.replacing()]).toEqual([]);
+    });
+
+    it('is empty again after a failure', async () => {
+        web();
+        host.crashing.add('web');
+        await replace('web');
+        expect([...update.replacing()]).toEqual([]);
+    });
+});
+
+describe('recover without a journal', () => {
+    const leftover = (fields) => host.add('web-dwa-old', { id: id('a'), running: false, ...fields });
+
+    it('removes the old container when the new one runs', async () => {
+        leftover();
+        host.add('web', { id: id('d') });
+        await recover(log);
+        expect(host.changes()).toEqual([DROP]);
+        expect(host.state()).toEqual({ web: true });
+    });
+
+    it('puts the old container back, without starting it, when the new one does not run', async () => {
+        leftover();
+        host.add('web', { id: id('d'), running: false });
+        await recover(log);
+        expect(host.changes()).toEqual([REMOVE, BACK]);
+        expect(host.find('web').Id).toBe(id('a'));
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('puts the old container back when there is no new one', async () => {
+        leftover();
+        await recover(log);
+        expect(host.changes()).toEqual([BACK]);
+    });
+
+    // Docker starts a restart: always container again when it restarts itself
+    it('stops an old container that runs beside the new one before removing it', async () => {
+        leftover({ running: true });
+        host.add('web', { id: id('d') });
+        await recover(log);
+        expect(host.changes()).toEqual([['container', 'stop', 'web-dwa-old'], DROP]);
+        expect(host.state()).toEqual({ web: true });
+    });
+
+    it('puts the old container back when the new one is in a crash loop', async () => {
+        leftover();
+        host.add('web', { id: id('d') }).State.Restarting = true;
+        await recover(log);
+        expect(host.find('web').Id).toBe(id('a'));
+    });
+
+    it("leaves the agent's own container alone", async () => {
+        leftover({ running: true, labels: { 'org.opencontainers.image.title': 'Dockwatch Agent' } });
+        host.add('web', { id: id('d') });
+        await recover(log);
+        expect(host.changes()).toEqual([]);
+    });
+
+    it('does nothing on a clean host', async () => {
+        web();
+        await recover(log);
+        expect(host.changes()).toEqual([]);
+    });
+
+    it('carries on past one that fails', async () => {
+        leftover();
+        host.add('db-dwa-old', { id: id('b'), running: false });
+        host.fail = (args) => args[1] === 'rename' && args[2] === 'web-dwa-old' && 'no';
+        await recover(log);
+        expect(host.state()).toEqual({ 'web-dwa-old': false, db: false });
+    });
+});
+
+describe('recover with a journal', () => {
+    const entry = (name, char, wasRunning = true) => ({ name, id: id(char), wasRunning });
+    /** The host as a kill after the nth successful change leaves it, with its journal. */
+    async function killAfter(count) {
+        let changes = 0;
+        let snapshot;
+        const take = () => { snapshot ??= { containers: structuredClone(host.containers), journal: journal() }; };
+        host.after = (args) => { if (['stop', 'start', 'rename', 'rm', 'create'].includes(args[1]) && ++changes === count) take(); };
+        await replace('web');
+        host.after = () => {};
+        if (!snapshot) return false;
+        host.containers.splice(0, Infinity, ...snapshot.containers);
+        if (snapshot.journal) writeJournal(snapshot.journal);
+        t.calls.length = 0;
+        return true;
+    }
+
+    it('starts the old container again when the kill came before the start', async () => {
+        web();
+        await killAfter(2);
+        expect(host.state()).toEqual({ 'web-dwa-old': false });
+        await recover(log);
+        expect(host.changes()).toEqual([BACK, START]);
+        expect(host.state()).toEqual({ web: true });
+        expect(journal()).toBeNull();
+    });
+
+    it('starts the old container again when the kill came before the rename', async () => {
+        web();
+        await killAfter(1);
+        await recover(log);
+        expect(host.changes()).toEqual([START]);
+        expect(host.find('web').Id).toBe(id('a'));
+    });
+
+    it('keeps a replacement that runs', async () => {
+        web();
+        await killAfter(4);
+        await recover(log);
+        expect(host.changes()).toEqual([DROP]);
+        expect(host.state()).toEqual({ web: true });
+        expect(host.find('web').isNew).toBe(true);
+    });
+
+    it('keeps the replacement of a stopped container, stopped', async () => {
+        host.add('web-dwa-old', { id: id('a'), running: false });
+        host.add('web', { id: id('d'), running: false });
+        writeJournal({ web: { committed: false, containers: [entry('web', 'a', false)] } });
+        await recover(log);
+        expect(host.changes()).toEqual([DROP]);
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    // Whatever the moment, every container is back under its name, in its state, on one parent
+    it.each([false, true].flatMap((failing) => Array.from({ length: 13 }, (_, i) => [i + 1, failing])))('leaves a working group after a kill at change %i, dependent failing: %s', async (count, failing) => {
+        withDependents();
+        if (failing) host.crashing.add('dep');
+        expect(await killAfter(count)).toBe(true);
+        await recover(log);
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+        for (const name of ['dep', 'idle']) {
+            expect(host.find(name).HostConfig.NetworkMode).toBe(`container:${host.find('web').Id}`);
+        }
+        const [parent, dependent] = ['web', 'dep'].map((name) => Date.parse(host.find(name).State.StartedAt));
+        expect(dependent).toBeGreaterThan(parent);
+        expect(journal()).toBeNull();
+    });
+
+    it('only finishes the removals once the update was complete', async () => {
+        host.add('web', { id: id('d'), running: false });
+        host.add('web-dwa-old', { id: id('a'), running: false });
+        writeJournal({ web: { committed: true, containers: [entry('web', 'a')] } });
+        await recover(log);
+        expect(host.changes()).toEqual([DROP]);
+        expect(host.find('web').Id).toBe(id('d'));
+    });
+
+    it('puts the old container back if the finished replacement has gone', async () => {
+        host.add('web-dwa-old', { id: id('a'), running: false });
+        writeJournal({ web: { committed: true, containers: [entry('web', 'a')] } });
+        await recover(log);
+        expect(host.state()).toEqual({ web: true });
+    });
+
+    it('never removes a container whose old one has gone', async () => {
+        host.add('web', { id: id('d'), running: false });
+        writeJournal({ web: { committed: false, containers: [entry('web', 'a')] } });
+        await recover(log);
+        expect(host.changes()).toEqual([]);
+        expect(journal()).toBeNull();
+    });
+
+    it('removes nothing when the old container has been renamed by hand', async () => {
+        host.add('web', { id: id('d'), running: false });
+        host.add('web-kept', { id: id('a'), running: false });
+        writeJournal({ web: { committed: false, containers: [entry('web', 'a')] } });
+        await recover(log);
+        expect(host.changes()).toEqual([]);
+        expect(journal()).toBeNull();
+    });
+
+    it('never rejects, and keeps the journal, when Docker is away', async () => {
+        writeJournal({ web: { committed: false, containers: [entry('web', 'a')] } });
+        host.down = true;
+        await expect(recover(log)).resolves.toBeUndefined();
+        expect(journal()).not.toBeNull();
+        expect(logged()).toContain('Cannot connect');
+    });
+
+    it.each(['nope', '[]', 'null', '{"web":1}', '{"web":{"containers":[null]}}'])('survives a journal of %s', async (text) => {
+        fs.writeFileSync(JOURNAL, text);
+        web();
+        await expect(recover(log)).resolves.toBeUndefined();
+        expect(host.changes()).toEqual([]);
+        expect(update.unfinished()).toBe(false);
+    });
+});
+
+describe('at start', () => {
+    // A docker that only records its arguments, so nothing reaches the host's
+    it('index.js recovers and keeps running without Docker', async () => {
+        const bin = path.join(t.dir, 'bin');
+        fs.mkdirSync(bin);
+        fs.writeFileSync(path.join(bin, 'docker'), `#!/bin/sh\necho "$@" >> "${bin}/calls"\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n`, { mode: 0o755 });
+        const index = fileURLToPath(new URL('../../index.js', import.meta.url));
+        const child = spawn(process.execPath, [index], { env: { ...process.env, PORT: '0', PATH: `${bin}:${process.env.PATH}` } });
+        let output = '';
+        for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => { output += data; });
+        try {
+            await vi.waitFor(() => expect(output).toContain('cannot recover'), { timeout: 4000 });
+            expect(fs.readFileSync(path.join(bin, 'calls'), 'utf8')).toContain('ps --all --format {{.Names}}');
+            expect(child.exitCode).toBeNull();
+        } finally {
+            child.kill();
+        }
+    });
+});

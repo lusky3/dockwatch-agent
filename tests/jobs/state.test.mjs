@@ -192,3 +192,37 @@ describe('a container set aside by an update', () => {
         expect(t.fileStore.readJsonFile('state').map((c) => c.Names)).toEqual(['web']);
     });
 });
+
+describe('a container being replaced', () => {
+    const inspectsWhile = (name, responder) => async () => {
+        const update = require('../../jobs/update.js');
+        const spy = vi.spyOn(update, 'replacing').mockReturnValueOnce(new Set([name])).mockReturnValue(new Set());
+        t.docker(responder);
+        try {
+            return await job({ cpuThreshold: '10' });
+        } finally {
+            spy.mockRestore();
+        }
+    };
+
+    it('is not reported while it is missing, and keeps its entry', async () => {
+        previous(container('web'), container('db'));
+        expect(await inspectsWhile('web', host(container('db')))()).toEqual({ notifications: [] });
+        const state = t.fileStore.readJsonFile('state');
+        expect(state.find((c) => c.Names === 'web')).toEqual({ Names: 'web', State: 'running' });
+        t.docker(host(container('web'), container('db')));
+        expect(await job()).toEqual({ notifications: [] });
+    });
+
+    it('is not reported while it is stopped or busy', async () => {
+        previous(container('web'), container('db'));
+        expect(await inspectsWhile('web', host(container('web', 'created', { CPUPerc: '99.00%' }), container('db')))()).toEqual({ notifications: [] });
+        expect(t.fileStore.readJsonFile('state').map((c) => c.State)).toEqual(['running', 'running']);
+    });
+
+    it('is left out until the next run if it was not known', async () => {
+        previous(container('db'));
+        expect(await inspectsWhile('web', host(container('web', 'created'), container('db')))()).toEqual({ notifications: [] });
+        expect(t.fileStore.readJsonFile('state').map((c) => c.Names)).toEqual(['db']);
+    });
+});

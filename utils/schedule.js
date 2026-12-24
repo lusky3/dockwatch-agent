@@ -64,6 +64,7 @@ const SCHEDULES = {
 const JOBS = [];
 const running = new Set();
 
+/** Writes a job's log lines to its file and the console. */
 function logger(name) {
     return (message) => {
         console.log(`[cron-${name}] ${message}`);
@@ -157,4 +158,4 @@ function start() {
     return () => clearTimeout(timer);
 }
 
-module.exports = { isDue, whole, tick, runJob, start, JOBS, SCHEDULES };
+module.exports = { isDue, whole, tick, runJob, start, logger, JOBS, SCHEDULES };
