@@ -6,7 +6,7 @@ export default defineConfig({
         coverage: {
             provider: 'v8',
             reporter: ['text', 'lcov', 'json-summary'],
-            include: ['controllers/**', 'middleware/**', 'routes/**', 'utils/**', 'index.js'],
+            include: ['controllers/**', 'jobs/**', 'middleware/**', 'routes/**', 'utils/**', 'index.js'],
         },
     },
 });
