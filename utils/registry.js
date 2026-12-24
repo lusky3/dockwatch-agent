@@ -4,6 +4,7 @@ const { assertRef } = require('./dockerCli');
 const TIMEOUT_MS = 60_000;
 const RETRY_MS = 3_000;
 const DAY_MS = 86_400_000;
+const DIGEST = /^sha(256:[0-9a-f]{64}|512:[0-9a-f]{128})$/;
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -49,7 +50,10 @@ async function regctl(args) {
 
 /** The digest of the image's manifest list, or of its manifest if it has none. */
 async function digest(image) {
-    return regctl(['image', 'digest', '--list', assertRef(image)]);
+    const answer = await regctl(['image', 'digest', '--list', assertRef(image)]);
+    // Anything else would differ from the local digest and look like an update
+    if (!DIGEST.test(answer)) throw new Error('regctl digest failed: not a digest');
+    return answer;
 }
 
 /** The image ref without its tag or digest. A colon before a `/` is a registry port. */
@@ -70,7 +74,7 @@ async function ageDays(image, imageDigest) {
         // reported below; the parser's message would quote the answer
     }
     if (Number.isNaN(created)) throw new Error('regctl config failed: no creation date');
-    return Math.floor(Math.abs(Date.now() - created) / DAY_MS);
+    return Math.floor(Math.max(0, Date.now() - created) / DAY_MS);
 }
 
 // For testing: inject a fake execFile; no argument restores the real one

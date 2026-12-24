@@ -56,6 +56,25 @@ describe('digest', () => {
         expect(calls).toHaveLength(2);
     });
 
+    it('accepts a sha512 digest', async () => {
+        const sha512 = `sha512:${'b'.repeat(128)}`;
+        fake(ok(`${sha512}\n`));
+        expect(await registry.digest('nginx')).toBe(sha512);
+    });
+
+    it.each([
+        ['a warning line first', `WARN secret-text\n${DIGEST}`],
+        ['a second line', `${DIGEST}\nsecret-text`],
+        ['other text', 'secret-text'],
+        ['a short digest', 'sha256:abc'],
+        ['a long digest', `${DIGEST}a`],
+        ['a sha512 of the wrong length', `sha512:${'a'.repeat(64)}`],
+    ])('rejects %s, without quoting it', async (_, stdout) => {
+        fake(ok(stdout));
+        const error = await settle(registry.digest('nginx')).then(() => null, (e) => e);
+        expect(error.message).toBe('regctl digest failed: not a digest');
+    });
+
     it.each([
         ['request failed: unauthorized [http 401]', 'login rejected or access denied'],
         ['request failed: forbidden [http 403]', 'login rejected or access denied'],
@@ -111,6 +130,11 @@ describe('ageDays', () => {
     it('counts whole days since the image was created', async () => {
         fake(config('2026-03-01T13:00:00.123456789Z'));
         expect(await registry.ageDays('nginx', DIGEST)).toBe(9);
+    });
+
+    it('counts an image dated in the future as new', async () => {
+        fake(config('2026-04-11T12:00:00Z'));
+        expect(await registry.ageDays('nginx', DIGEST)).toBe(0);
     });
 
     it('retries once after an empty answer', async () => {
