@@ -1,11 +1,10 @@
-const crypto = require('node:crypto');
 const getDocker = require('../utils/docker');
-const getDb = require('../utils/database');
 const { run, runStreams, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
+const { inOrder, stopContainer, startContainer } = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
 // Endpoints whose upstream result is Docker CLI output run the CLI, so their
@@ -52,19 +51,8 @@ const refs = (value) => {
     names.forEach(assertRef);
     return names.length ? names : [assertRef('')];
 };
-// A primary stops waiting after its remoteServerTimeout and sends the next step
-// of an update anyway, so the agent keeps the steps in order.
-const queues = new Map();
-function inOrder(name, fn) {
-    const next = (queues.get(name) || Promise.resolve()).catch(() => {}).then(() => fn());
-    queues.set(name, next);
-    const clear = () => { if (queues.get(name) === next) queues.delete(name); };
-    next.then(clear, clear);
-    return next;
-}
 const pulls = new Map();
 
-const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 const parse = (json) => JSON.parse(json);
 const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
 
@@ -159,20 +147,6 @@ const getOrphansNetworks = handle(async () => {
 const getOrphansVolumes = handle(() => runJson(['volume', 'ls', '-f', 'dangling=true']));
 
 // --- Container actions ---
-
-function stopContainer(name) {
-    const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM containers WHERE hash = ?').get(md5(name));
-    const args = ['container', 'stop'];
-    let timeoutMs = ACTION_TIMEOUT_MS;
-    if (truthy(row?.shutdownDelay)) {
-        const seconds = Number(row.shutdownDelaySeconds) >= 5 ? Math.min(Math.floor(row.shutdownDelaySeconds), 3600) : 120;
-        args.push('-t', String(seconds));
-        timeoutMs = Math.max(timeoutMs, (seconds + 30) * 1000);
-    }
-    return run([...args, name], { timeoutMs });
-}
-
-const startContainer = (name) => run(['container', 'start', name], { timeoutMs: ACTION_TIMEOUT_MS });
 
 const logLine = (action, output) => `docker/container/${action}: ${JSON.stringify(output)}`;
 
