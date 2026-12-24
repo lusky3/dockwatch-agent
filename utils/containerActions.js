@@ -133,8 +133,39 @@ async function failureOf(command, name) {
     }
 }
 
+// One command, so that the daemon finishes it even if the agent is killed
+function restartCommand(name) {
+    const { args, timeoutMs } = stopCommand(name);
+    return { args: ['container', 'restart', ...args.slice(2)], timeoutMs };
+}
+
+const START_RETRIES = 2;
+let retryDelayMs = 5_000;
+
+async function isRunning(name) {
+    try {
+        const [row] = JSON.parse(await runJson(['container', 'inspect', name], { strict: true }));
+        return row?.Name === `/${name}` && Boolean(row.State?.Running);
+    } catch {
+        return false;
+    }
+}
+
+/** Restarts one container; returns why it failed, or null. A failed start is tried again. */
+async function restart(name) {
+    let error = await failureOf(restartCommand, name);
+    // Still running: it was not stopped, so there is nothing to start
+    if (!error || await isRunning(name)) return error;
+    for (let retry = 0; error && retry < START_RETRIES; retry += 1) {
+        await new Promise((resolve) => { setTimeout(resolve, retryDelayMs); });
+        error = await failureOf(startCommand, name);
+    }
+    return error;
+}
+
 /**
  * Restarts a container, then those using its network, carrying on past failures.
+ * They stay as they are if the container itself fails: without it none could start.
  * Queues each, so do not call it from inOrder().
  * @returns {Promise<{name: string, ok: boolean, error: string|null}[]>}
  */
@@ -144,11 +175,9 @@ async function restartWithDependencies(name) {
     const results = [];
     try {
         for (const target of [name, ...(dependencies[name]?.containers || [])]) {
-            const errors = await inOrder(target, async () => [
-                await failureOf(stopCommand, target),
-                await failureOf(startCommand, target),
-            ]);
-            const error = errors.filter(Boolean).join('; ') || null;
+            const error = results[0]?.error
+                ? `not restarted, because ${name} was not`
+                : await inOrder(target, () => restart(target));
             results.push({ name: target, ok: !error, error });
         }
     } finally {
@@ -157,6 +186,10 @@ async function restartWithDependencies(name) {
     return results;
 }
 
+// For testing
+const _setRetryDelay = (ms) => { retryDelayMs = ms; };
+
 module.exports = {
+    findParent, _setRetryDelay,
     ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
 };

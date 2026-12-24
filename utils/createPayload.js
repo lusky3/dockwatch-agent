@@ -1,6 +1,8 @@
 // Port of apiCreateContainer() in upstream's classes/traits/Docker/API.php
 // (develop, 76221fb): an Engine API create request built from inspect data.
 
+const path = require('node:path');
+
 // PHP empty(): null, false, 0, '', [] and {}
 const isEmpty = (v) => !v || (typeof v === 'object' && Object.keys(v).length === 0);
 
@@ -36,6 +38,9 @@ function fixMounts(mounts) {
     return mounts;
 }
 
+// Docker cleans the paths it reports, but not those in Binds and Mounts
+const cleanPath = (target) => path.posix.join('/', target ?? '', '.');
+
 // Volumes Docker made for the image's VOLUME lines appear only in the top-level
 // Mounts. Without naming them the new container would get empty ones. (Upstream
 // does not do this.)
@@ -44,15 +49,15 @@ function keepVolumes(host, mounts) {
     // An anonymous --mount has no source, which would also give an empty volume
     for (const mount of host.Mounts || []) {
         if (mount.Type !== 'volume' || mount.Source) continue;
-        const current = volumes.find((m) => m.Destination === mount.Target);
+        const current = volumes.find((m) => cleanPath(m.Destination) === cleanPath(mount.Target));
         if (current) mount.Source = current.Name;
     }
     const taken = new Set([
-        ...(host.Binds || []).map((bind) => bind.split(':')[1]),
-        ...(host.Mounts || []).map((mount) => mount.Target),
+        ...(host.Binds || []).map((bind) => cleanPath(bind.split(':')[1])),
+        ...(host.Mounts || []).map((mount) => cleanPath(mount.Target)),
     ]);
     const kept = volumes
-        .filter((m) => !taken.has(m.Destination))
+        .filter((m) => !taken.has(cleanPath(m.Destination)))
         .map((m) => `${m.Name}:${m.Destination}${m.RW === false ? ':ro' : ''}`);
     if (kept.length) host.Binds = [...(host.Binds || []), ...kept];
 }
@@ -71,6 +76,8 @@ function buildCreatePayload(source, dependencyFile) {
         Domainname: config.Domainname,
         User: config.User,
         Tty: config.Tty,
+        OpenStdin: config.OpenStdin,
+        StdinOnce: config.StdinOnce,
         Entrypoint: config.Entrypoint,
         Image: config.Image,
         StopTimeout: config.StopTimeout,

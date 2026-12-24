@@ -56,6 +56,7 @@ beforeEach(() => {
     t.getDb().prepare('DELETE FROM containers').run();
     update._setDelay(1);
     pulls._reset();
+    require('../../utils/containerActions.js')._setRetryDelay(1);
     host = fakeHost(t);
     answers = {};
     asked = [];
@@ -241,6 +242,33 @@ describe('an automatic update that is only reported', () => {
         await expectOnlyReported({});
     });
 
+    it('for a paused container', async () => {
+        outdated('web').State.Paused = true;
+        await expectOnlyReported({});
+    });
+
+    it.each([
+        ['updates is 2', { updates: 2 }, true],
+        ['updates is 0', { updates: 0 }, false],
+        ['the minimum age is above it', { minAge: 90 }, true],
+    ])('when the row changed during the check so that %s', async (_, change, reports) => {
+        outdated('web');
+        host.after = (args) => {
+            if (args[0] !== 'ps' || !asked.length) return;
+            for (const [key, value] of Object.entries(change)) t.getDb().prepare(`UPDATE containers SET ${key} = ?`).run(value);
+        };
+        expect((await run()).notifications).toHaveLength(reports ? 1 : 0);
+        expect(host.changes()).toEqual([]);
+    });
+
+    it('when a dependent would move to another image', async () => {
+        outdated('web');
+        host.tags['dep:1'] = NEW;
+        host.add('dep', { id: id('d'), image: 'dep:1', network: `container:${id('a')}` });
+        await expectOnlyReported({});
+        expect(logged()).toContain('dep:1');
+    });
+
     it('when the update fails, with the old container running again', async () => {
         outdated('web');
         host.crashing.add('web');
@@ -335,7 +363,7 @@ describe('scheduled restarts', () => {
         await run(at(4, 30));
         pulls._reset();
         await run(at(4, 30));
-        expect(host.changes().slice(0, 4).map((a) => `${a[1]} ${a.at(-1)}`)).toEqual(['stop web', 'start web', 'stop dep', 'start dep']);
+        expect(host.changes().slice(0, 2)).toEqual([['container', 'restart', 'web'], ['container', 'restart', 'dep']]);
     });
 
     it('does not restart without autoRestart', async () => {
@@ -346,7 +374,11 @@ describe('scheduled restarts', () => {
 
     it('logs a restart that fails', async () => {
         outdated('web', {}, restart);
-        host.fail = (args) => args[1] === 'start' && 'port in use';
+        host.fail = (args) => {
+            if (!['restart', 'start'].includes(args[1])) return null;
+            host.find('web').State.Running = false;
+            return 'port in use';
+        };
         await run();
         expect(logged()).toContain('port in use');
     });

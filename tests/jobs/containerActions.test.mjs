@@ -114,18 +114,28 @@ describe('refreshDependencies with a previous file', () => {
 });
 
 describe('restartWithDependencies', () => {
-    const changes = () => t.args().filter((a) => a[0] === 'container').map((a) => `${a[1]} ${a.at(-1)}`);
+    beforeEach(() => actions._setRetryDelay(1));
+    const changes = () => t.args().filter((a) => a[0] === 'container' && a[1] !== 'inspect').map((a) => `${a[1]} ${a.at(-1)}`);
 
     it('restarts the parent, then each dependent', async () => {
         t.docker(host(...VPN));
         await actions.restartWithDependencies('vpn');
-        expect(changes()).toEqual(['stop vpn', 'start vpn', 'stop by-id', 'start by-id', 'stop by-name', 'start by-name']);
+        expect(changes()).toEqual(['restart vpn', 'restart by-id', 'restart by-name']);
     });
 
     it('restarts a container without dependents alone', async () => {
         t.docker(host(...VPN));
         await actions.restartWithDependencies('plain');
-        expect(changes()).toEqual(['stop plain', 'start plain']);
+        expect(changes()).toEqual(['restart plain']);
+    });
+
+    it('honours the shutdown delay', async () => {
+        const hash = require('node:crypto').createHash('md5').update('plain').digest('hex');
+        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, 200)').run(hash);
+        t.docker(host(...VPN));
+        await actions.restartWithDependencies('plain');
+        expect(t.args().at(-1)).toEqual(['container', 'restart', '-t', '200', 'plain']);
+        t.getDb().prepare('DELETE FROM containers').run();
     });
 
     it('waits for the steps already queued for the container', async () => {
@@ -138,7 +148,7 @@ describe('restartWithDependencies', () => {
         expect(changes()).toEqual([]);
         release();
         await Promise.all([held, restart]);
-        expect(changes()).toEqual(['stop plain', 'start plain']);
+        expect(changes()).toEqual(['restart plain']);
     });
 
     it('reports every restart', async () => {
@@ -147,23 +157,43 @@ describe('restartWithDependencies', () => {
             ['vpn', 'by-id', 'by-name'].map((name) => ({ name, ok: true, error: null })));
     });
 
-    it('carries on past failures and reports them', async () => {
-        t.docker((args) => {
-            if (args[1] === 'start' && ['vpn', 'by-id'].includes(args.at(-1))) return { code: 1, stderr: `cannot start ${args.at(-1)}\n` };
-            return host(...VPN)(args);
-        });
+    /** The host, with `failing` commands refused and the named containers running. */
+    const failing = (refused, running = []) => (args) => {
+        const command = `${args[1]} ${args.at(-1)}`;
+        if (refused.includes(command)) return { code: 1, stderr: `cannot ${command}\n` };
+        if (args[0] === 'container' && args[1] === 'inspect') return { stdout: lines({ Name: `/${args[2]}`, State: { Running: running.includes(args[2]) } }) };
+        return host(...VPN)(args);
+    };
+
+    it('carries on past a dependent that fails, and reports it', async () => {
+        t.docker(failing(['restart by-id', 'start by-id']));
         expect(await actions.restartWithDependencies('vpn')).toEqual([
-            { name: 'vpn', ok: false, error: 'cannot start vpn' },
+            { name: 'vpn', ok: true, error: null },
             { name: 'by-id', ok: false, error: 'cannot start by-id' },
             { name: 'by-name', ok: true, error: null },
         ]);
-        expect(changes()).toEqual(['stop vpn', 'start vpn', 'stop by-id', 'start by-id', 'stop by-name', 'start by-name']);
     });
 
-    it('still starts a container whose stop failed, and reports it', async () => {
-        t.docker((args) => (args[1] === 'stop' ? { code: 1, stderr: 'no stop' } : host(...VPN)(args)));
-        expect(await actions.restartWithDependencies('plain')).toEqual([{ name: 'plain', ok: false, error: 'no stop' }]);
-        expect(changes()).toEqual(['stop plain', 'start plain']);
+    it('starts a container again whose restart left it stopped', async () => {
+        let refusals = 1;
+        t.docker((args) => (args[1] === 'start' && refusals-- > 0 ? { code: 1, stderr: 'busy' } : failing(['restart plain'])(args)));
+        expect(await actions.restartWithDependencies('plain')).toEqual([{ name: 'plain', ok: true, error: null }]);
+        expect(changes()).toEqual(['restart plain', 'start plain', 'start plain']);
+    });
+
+    it('reports a restart that did not stop the container', async () => {
+        t.docker(failing(['restart plain'], ['plain']));
+        expect(await actions.restartWithDependencies('plain')).toEqual([{ name: 'plain', ok: false, error: 'cannot restart plain' }]);
+        expect(changes()).toEqual(['restart plain']);
+    });
+
+    // Stopped, they could not start again
+    it('leaves the dependents alone when the parent does not restart', async () => {
+        t.docker(failing(['restart vpn', 'start vpn']));
+        const results = await actions.restartWithDependencies('vpn');
+        expect(results.map((r) => [r.name, r.ok])).toEqual([['vpn', false], ['by-id', false], ['by-name', false]]);
+        expect(results[1].error).toContain('vpn');
+        expect(changes()).toEqual(['restart vpn', 'start vpn', 'start vpn']);
     });
 
     it('rejects a name the CLI would read as an option', async () => {

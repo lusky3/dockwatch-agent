@@ -56,15 +56,40 @@ export function fakeHost(t) {
     /** {name: running} of every container. */
     host.state = () => Object.fromEntries(host.containers.map((c) => [nameOf(c), c.State.Running]));
 
+    const refOf = (mode) => /^container:(.*)/.exec(mode ?? '')?.[1];
+    /** What the daemon fills in from the image when the request leaves it out. */
+    const mergeConfig = (body, image) => {
+        const own = structuredClone(body);
+        delete own.HostConfig;
+        delete own.NetworkingConfig;
+        const keys = (list) => new Set((list ?? []).map((entry) => entry.split('=')[0]));
+        if (!own.Entrypoint?.length) {
+            if (!own.Cmd?.length) own.Cmd = image.Cmd;
+            own.Entrypoint ??= image.Entrypoint;
+        }
+        if (own.Entrypoint?.length === 1 && own.Entrypoint[0] === '') own.Entrypoint = null;
+        const set = keys(own.Env);
+        own.Env = [...(own.Env ?? []), ...(image.Env ?? []).filter((entry) => !set.has(entry.split('=')[0]))];
+        for (const key of ['Labels', 'ExposedPorts', 'Volumes']) own[key] = { ...image[key], ...own[key] };
+        for (const key of ['User', 'WorkingDir', 'StopSignal', 'Healthcheck']) own[key] ||= image[key];
+        return JSON.parse(JSON.stringify(own));
+    };
+
     const gone = (ref) => ({ code: 1, stderr: `Error response from daemon: No such container: ${ref}` });
     const refused = (stderr) => ({ code: 1, stderr: `Error response from daemon: ${stderr}` });
 
     const commands = {
         stop(c) { c.State.Running = false; },
         start(c) {
-            const [, parent] = /^container:(.*)/.exec(c.HostConfig.NetworkMode) || [];
-            if (parent && !host.find(parent)?.State.Running) return refused(`cannot join network of a non running container: ${parent}`);
+            for (const mode of ['NetworkMode', 'PidMode', 'IpcMode']) {
+                const parent = refOf(c.HostConfig[mode]);
+                if (parent && !host.find(parent)?.State.Running) return refused(`cannot join ${mode} of a non running container: ${parent}`);
+            }
             c.State = { Running: true, Restarting: Boolean(c.isNew) && host.crashing.has(nameOf(c)), StartedAt: tick() };
+        },
+        restart(c) {
+            c.State.Running = false;
+            return commands.start(c);
         },
         rm(c, args) {
             if (c.State.Running && !args.includes('-f')) return refused('container is running');
@@ -133,7 +158,9 @@ export function fakeHost(t) {
         await host.onCreate(name);
         if (host.containers.some((c) => nameOf(c) === name)) throw new Error(`Conflict. The container name "/${name}" is already in use`);
         const row = host.add(name, { id: `${created += 1}`.padStart(64, 'e'), image: body.Image, imageId: host.tags[body.Image] ?? sha('1'), running: false });
-        Object.assign(row, { isNew: true, HostConfig: body.HostConfig, Config: { ...row.Config, Labels: body.Labels } });
+        // As sent, through JSON, so that a field the payload loses is lost here too
+        const sent = JSON.parse(JSON.stringify(body));
+        Object.assign(row, { isNew: true, HostConfig: sent.HostConfig, Config: mergeConfig(sent, host.images[row.Image]?.Config ?? {}) });
         host.after(['API', 'create', name]);
         return { id: row.Id };
     };

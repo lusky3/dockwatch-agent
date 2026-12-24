@@ -31,6 +31,8 @@ beforeEach(() => {
     t.fileStore.writeJsonFile('dependency', {});
     update._setDelay(1);
     host = fakeHost(t);
+    host.image(sha('3'));
+    host.tags['dep:1'] = sha('3');
     host.image(OLD, { Config: { Labels: { 'org.opencontainers.image.version': '1.0' } } });
     host.image(NEW, { Config: { Labels: {}, Env: ['PATH=/', 'VERSION=2.0'] } });
     host.tags['app:1'] = OLD;
@@ -63,6 +65,7 @@ describe('replaceContainer', () => {
         expect(host.state()).toEqual({ web: true });
         expect(host.find('web').Image).toBe(NEW);
         expect(journal()).toBeNull();
+        expect(logged()).toContain('renaming web to web-dwa-old');
     });
 
     it('honours the shutdown delay', async () => {
@@ -326,8 +329,8 @@ describe('containers using the network of the replaced one', () => {
 
     it('follows a chain of them', async () => {
         web();
-        host.add('dep', { id: id('b'), network: `container:${id('a')}` });
-        host.add('leaf', { id: id('c'), network: `container:${id('b')}` });
+        host.add('dep', { id: id('b'), image: 'dep:1', imageId: sha('3'), network: `container:${id('a')}` });
+        host.add('leaf', { id: id('c'), image: 'dep:1', imageId: sha('3'), network: `container:${id('b')}` });
         expect((await replace('web')).status).toBe('updated');
         expect(host.find('leaf').HostConfig.NetworkMode).toBe(`container:${host.find('dep').Id}`);
         expect(host.state()).toEqual({ web: true, dep: true, leaf: true });
@@ -378,26 +381,216 @@ describe('containers using the network of the replaced one', () => {
     });
 });
 
-it('does not stop a dependent it could not start again on a stopped parent', async () => {
-    host.add('dep', { id: id('b'), network: `container:${id('a')}` });
-    web().State.Running = false;
-    host.onCreate = () => { throw new Error('invalid mount'); };
-    await replace('web');
-    expect(host.state()).toEqual({ dep: true, web: false });
+describe('a running container that could not be started again', () => {
+    const dep = (fields) => host.add('dep', { id: id('b'), image: 'dep:1', imageId: sha('3'), network: `container:${id('a')}`, ...fields });
+    const expectRefused = async (name) => {
+        const before = host.state();
+        expect(await update.stopBlocker(name)).toContain('dep');
+        expect((await replace(name)).status).toBe('failed');
+        expect(host.changes().every((a) => a[1] === 'pull')).toBe(true);
+        expect(host.state()).toEqual(before);
+    };
+    beforeEach(() => { host.remote['dep:1'] = NEW; });
+
+    it('holds the update of its stopped parent', async () => {
+        dep();
+        web({ running: false });
+        await expectRefused('web');
+    });
+
+    it('is not updated while its parent is stopped', async () => {
+        dep();
+        web({ running: false });
+        await expectRefused('dep');
+    });
+
+    it('is not updated when its parent was recreated', async () => {
+        dep({ network: `container:${id('9')}` });
+        web();
+        t.fileStore.writeJsonFile('dependency', { web: { id: id('9'), containers: ['dep'] } });
+        await expectRefused('dep');
+    });
+
+    it('holds the update of a parent it is linked to by the file alone', async () => {
+        dep({ network: `container:${id('9')}` });
+        web();
+        t.fileStore.writeJsonFile('dependency', { web: { id: id('9'), containers: ['dep'] } });
+        await expectRefused('web');
+    });
+
+    it('is not stopped while an update is undone', async () => {
+        dep({ network: `container:${id('9')}` });
+        web({ running: false });
+        const containers = [['web', 'a'], ['dep', 'b']].map(([name, char]) => ({ name, id: id(char), wasRunning: true }));
+        writeJournal({ web: { committed: false, containers } });
+        await recover(log);
+        expect(host.state()).toEqual({ web: true, dep: true });
+        expect(host.changes()).toEqual([START]);
+    });
+
+    it('is not stopped while an update of a stopped parent is undone', async () => {
+        dep();
+        web({ running: false }).State.StartedAt = '2030-01-01T00:00:00Z';
+        writeJournal({ web: { committed: false, containers: [{ name: 'web', id: id('a'), wasRunning: false }, { name: 'dep', id: id('b'), wasRunning: true }] } });
+        await recover(log);
+        expect(host.changes()).toEqual([]);
+    });
+
+    it('does not hold back a stopped one, which is linked again', async () => {
+        dep({ network: `container:${id('9')}`, running: false });
+        web();
+        t.fileStore.writeJsonFile('dependency', { web: { id: id('9'), containers: ['dep'] } });
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.find('dep').HostConfig.NetworkMode).toBe(`container:${host.find('web').Id}`);
+    });
+});
+
+describe('a container sharing the process or IPC namespace', () => {
+    it.each([['PidMode', 'web'], ['IpcMode', 'web'], ['PidMode', 'dep'], ['PidMode', id('a')]])('of a member, by %s container:%s, holds the update', async (mode, ref) => {
+        withDependents();
+        host.add('tool', { id: id('d'), running: false, [mode]: `container:${ref}` });
+        expect(await update.stopBlocker('web')).toContain('tool');
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it('of another container does not', async () => {
+        web();
+        host.add('other', { id: id('c') });
+        host.add('tool', { id: id('d'), PidMode: 'container:other', IpcMode: 'private' });
+        expect((await replace('web')).status).toBe('updated');
+    });
+});
+
+describe('a dependent whose tag now means another image', () => {
+    const settings = (fields) => {
+        const row = { hash: crypto.createHash('md5').update('dep').digest('hex'), updates: 1, minAge: 0, ...fields };
+        t.getDb().prepare('INSERT INTO containers (hash, updates, minAge) VALUES (@hash, @updates, @minAge)').run(row);
+    };
+    beforeEach(() => {
+        withDependents();
+        host.containers.pop();
+        host.image(sha('4'), { Created: new Date(Date.now() - 5 * 86_400_000).toISOString() });
+        host.tags['dep:1'] = sha('4');
+    });
+    afterEach(() => t.getDb().prepare('DELETE FROM containers').run());
+
+    const expectHeld = async () => {
+        expect(await update.updateBlocker('web')).toContain('dep:1');
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual([PULL]);
+    };
+
+    it('holds the update without settings', expectHeld);
+    it.each([[{ updates: 2 }], [{ updates: 0 }], [{ minAge: 7 }]])('holds the update with %j', async (fields) => {
+        settings(fields);
+        await expectHeld();
+    });
+    // The pull itself moves the tag they share
+    it('holds the update of a parent with the same image', async () => {
+        Object.assign(host.find('dep'), { Image: OLD }).Config.Image = 'app:1';
+        await replace('web');
+        expect(host.changes()).toEqual([PULL]);
+    });
+    it('holds the update when its image is on the skip list', async () => {
+        settings();
+        host.find('dep').Config.Image = 'nginx:1';
+        host.tags['nginx:1'] = sha('4');
+        expect(await update.updateBlocker('web')).toContain('nginx:1');
+    });
+    it('holds the update when the tag is gone, whatever its settings', async () => {
+        settings();
+        delete host.tags['dep:1'];
+        await expectHeld();
+    });
+    it('moves along when it may be updated itself', async () => {
+        settings({ minAge: 5 });
+        expect(await update.updateBlocker('web')).toBeNull();
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.find('dep').Image).toBe(sha('4'));
+    });
+});
+
+describe('image defaults', () => {
+    const oldConfig = {
+        Entrypoint: ['/old'], Cmd: ['serve'], Env: ['PATH=/old', 'MODE=a'], WorkingDir: '/old', User: 'old', StopSignal: 'SIGTERM',
+        Healthcheck: { Test: ['CMD', 'old'] }, Labels: { version: '1', keep: 'image' }, ExposedPorts: { '80/tcp': {} }, Volumes: { '/old': {} },
+    };
+    const newConfig = {
+        Entrypoint: ['/new'], Cmd: ['run'], Env: ['PATH=/new', 'MODE=b'], WorkingDir: '/new', User: 'new', StopSignal: 'SIGINT',
+        Healthcheck: { Test: ['CMD', 'new'] }, Labels: { version: '2' }, ExposedPorts: { '81/tcp': {} }, Volumes: { '/new': {} },
+    };
+    const run = async (own = {}, hostConfig = {}) => {
+        host.images[OLD].Config = oldConfig;
+        host.images[NEW].Config = newConfig;
+        const row = web(hostConfig);
+        row.Config = { Image: 'app:1', ...structuredClone(oldConfig), ...own };
+        expect((await replace('web')).status).toBe('updated');
+        return host.find('web').Config;
+    };
+
+    it('come from the new image', async () => {
+        expect(await run()).toMatchObject({ ...newConfig, Labels: { version: '2' } });
+        const { Labels, Env, ExposedPorts, Volumes } = host.find('web').Config;
+        expect([Labels, Env, ExposedPorts, Volumes]).toEqual([newConfig.Labels, newConfig.Env, newConfig.ExposedPorts, newConfig.Volumes]);
+    });
+
+    it('do not replace what the user set', async () => {
+        const own = {
+            Cmd: ['mine'], Env: ['PATH=/old', 'MODE=mine', 'TOKEN=x'], WorkingDir: '/mine', User: '1000', StopSignal: 'SIGQUIT', Healthcheck: { Test: ['NONE'] },
+            Labels: { ...oldConfig.Labels, 'com.docker.compose.project': 'p' }, ExposedPorts: { '80/tcp': {}, '90/tcp': {} }, Volumes: { '/old': {}, '/mine': {} },
+            OpenStdin: true,
+        };
+        const config = await run(own);
+        expect(config).toMatchObject({ Entrypoint: ['/new'], Cmd: ['mine'], WorkingDir: '/mine', User: '1000', StopSignal: 'SIGQUIT', Healthcheck: { Test: ['NONE'] }, OpenStdin: true });
+        expect(config.Env.sort()).toEqual(['MODE=mine', 'PATH=/new', 'TOKEN=x']);
+        expect(config.Labels).toEqual({ version: '2', 'com.docker.compose.project': 'p' });
+        expect(Object.keys(config.ExposedPorts).sort()).toEqual(['81/tcp', '90/tcp']);
+        expect(Object.keys(config.Volumes).sort()).toEqual(['/mine', '/new']);
+    });
+
+    it('do not add a command to an entrypoint the user set', async () => {
+        expect(await run({ Entrypoint: ['/mine'] })).toMatchObject({ Entrypoint: ['/mine'], Cmd: ['serve'] });
+    });
+
+    it('leave out the command under an overridden entrypoint that had none', async () => {
+        const config = await run({ Entrypoint: ['/mine'], Cmd: null });
+        expect(config.Entrypoint).toEqual(['/mine']);
+        expect(config.Cmd ?? null).toBeNull();
+    });
+
+    it('do not bring back an entrypoint the user cleared', async () => {
+        const config = await run({ Entrypoint: null, Cmd: ['mine'] });
+        expect(config.Entrypoint).toBeNull();
+        expect(config.Cmd).toEqual(['mine']);
+    });
+
+    // Docker publishes only ports that are exposed
+    it('do not unexpose a published port', async () => {
+        const config = await run({}, { PortBindings: { '80/tcp': [{ HostPort: '8080' }] } });
+        expect(Object.keys(config.ExposedPorts).sort()).toEqual(['80/tcp', '81/tcp']);
+    });
+
+    it.each([['the container', OLD, []], ['a dependent', sha('3'), [PULL]]])('hold the update when the old image of %s cannot be inspected', async (_, image, changes) => {
+        withDependents();
+        host.fail = (args) => args[0] === 'image' && args[2] === image && 'No such image: x';
+        expect((await replace('web')).status).toBe('failed');
+        expect(host.changes()).toEqual(changes);
+    });
 });
 
 describe('containers that must not be stopped', () => {
     const SELF = { 'org.opencontainers.image.title': 'Dockwatch Agent' };
     const swarm = { 'com.docker.swarm.service.id': 'x' };
 
-    it.each([['its own', { labels: SELF }], ['an AutoRemove', { AutoRemove: true }], ['a swarm', { labels: swarm }]])(
-        'refuses %s container, as itself and as a dependent', async (_, fields) => {
-            web(fields);
+    it.each([['its own', { labels: SELF }], ['an AutoRemove', { AutoRemove: true }], ['a swarm', { labels: swarm }], ['a paused', {}, true]])(
+        'refuses %s container, as itself and as a dependent', async (_, fields, paused = false) => {
+            web(fields).State.Paused = paused;
             expect((await replace('web')).status).toBe('failed');
             expect(await update.stopBlocker('web')).toEqual(expect.any(String));
             host.containers.length = 0;
             web();
-            host.add('dep', { id: id('b'), network: `container:${id('a')}`, ...fields });
+            host.add('dep', { id: id('b'), network: `container:${id('a')}`, ...fields }).State.Paused = paused;
             expect((await replace('web')).status).toBe('failed');
             expect(await update.stopBlocker('web')).toContain('dep');
             expect(host.changes()).toEqual([PULL]);

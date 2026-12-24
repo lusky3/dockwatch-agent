@@ -11,14 +11,17 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies,
+    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent,
 } = require('../utils/containerActions');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
-const { protectedReason } = require('../utils/safety');
+const withoutImageDefaults = require('../utils/imageDefaults');
+const { protectedReason, updateHold } = require('../utils/safety');
+const { getSettings, getContainerRow } = require('../utils/settings');
 
 const SUFFIX = '-dwa-old';
+const DAY_MS = 86_400_000;
 const PULL_TIMEOUT_MS = 15 * 60_000;
 const JOURNAL = path.join(CONFIG_DIR, 'update-journal.json');
 
@@ -72,6 +75,13 @@ async function needContainer(name) {
     const row = await findByName(name);
     if (!row) throw new Error(`there is no container ${name}`);
     return row;
+}
+
+/** The image a container runs. Without it, its settings cannot be told from the image's. */
+async function needImage(id, name) {
+    const image = id && await inspect('image', id);
+    if (!image) throw new Error(`the image ${name} runs cannot be inspected`);
+    return image;
 }
 
 const isUp = (row) => Boolean(row?.State?.Running) && !row.State.Restarting;
@@ -168,10 +178,83 @@ function blockerIn(rows) {
     return null;
 }
 
+/** Every container's inspect data. One that goes meanwhile is left out. */
+async function listAll() {
+    const ids = (await runStrict(['ps', '--all', '--no-trunc', '--format', '{{.ID}}'])).split('\n').filter(Boolean);
+    return ids.length ? JSON.parse(await runJson(['container', 'inspect', ...ids], { strict: true })) : [];
+}
+
+/** The container in `all` whose namespace `mode` shares, null if there is none, or undefined if it shares none. */
+function sharedWith(mode, all) {
+    if (!String(mode ?? '').startsWith('container:')) return undefined;
+    const listed = all.map((row) => ({ id: row.Id, name: row.Name.slice(1), row }));
+    return findParent(mode.slice('container:'.length), listed)?.row ?? null;
+}
+
+const SHARED_MODES = ['NetworkMode', 'PidMode', 'IpcMode'];
+
+/** Why stopping or replacing these containers would leave one that cannot start again, or null. */
+function sharingBlocker(rows, all) {
+    for (const row of rows.filter((member) => member.State?.Running)) {
+        const stuck = SHARED_MODES.some((key) => {
+            const other = sharedWith(row.HostConfig?.[key], all);
+            return other !== undefined && !other?.State?.Running;
+        });
+        if (stuck) return `${row.Name.slice(1)} could not be started again: the container it is attached to is stopped or gone`;
+    }
+    // They hold on to the ID, and nothing here recreates them
+    const ids = new Set(rows.map((row) => row.Id));
+    const sharer = all.find((row) => [row.HostConfig?.PidMode, row.HostConfig?.IpcMode].some((mode) => ids.has(sharedWith(mode, all)?.Id)));
+    return sharer ? `${sharer.Name.slice(1)} shares its process or IPC namespace` : null;
+}
+
+/** The containers as they are now, and why a job must not stop them, or null. */
+async function inspectGroup(names) {
+    const all = await listAll();
+    const rows = names.map((name) => {
+        const row = all.find((candidate) => candidate.Name === `/${name}`);
+        if (!row) throw new Error(`there is no container ${name}`);
+        return row;
+    });
+    return { rows, blocker: blockerIn(rows) ?? sharingBlocker(rows, all) };
+}
+
+const inspectGroupOf = async (name) => inspectGroup(groupOf(name, await refreshDependencies()));
+
 /** Why a job must not stop `name` and the containers on its network, or null. */
-async function stopBlocker(name) {
-    const names = groupOf(name, await refreshDependencies());
-    return blockerIn(await Promise.all(names.map(needContainer)));
+const stopBlocker = async (name) => (await inspectGroupOf(name)).blocker;
+
+/**
+ * Why a dependent must not be recreated, or null. That takes the image its tag
+ * means now, which may be one its own settings would not have let it have.
+ */
+async function dependentHold(row) {
+    const name = row.Name.slice(1);
+    const image = row.Config.Image;
+    const tagged = await inspect('image', image);
+    if (!tagged) return `the image ${image} of ${name} is not here`;
+    if (tagged.Id === row.Image) return null;
+    const settings = getContainerRow(name);
+    const created = Date.parse(tagged.Created);
+    const age = Number.isNaN(created) ? null : Math.floor((Date.now() - created) / DAY_MS);
+    const hold = Number(settings?.updates) === 1
+        ? updateHold({ image, age, minAge: settings.minAge, settings: getSettings() })
+        : 'it is not set to update';
+    return hold && `${name} would move to a newer ${image}: ${hold}`;
+}
+
+async function firstHold(dependents) {
+    for (const row of dependents) {
+        const hold = await dependentHold(row);
+        if (hold) return hold;
+    }
+    return null;
+}
+
+/** Why `name` must not be updated, or null: what stopBlocker() finds, or a dependent that must keep its image. */
+async function updateBlocker(name) {
+    const { rows, blocker } = await inspectGroupOf(name);
+    return blocker ?? firstHold(rows.slice(1));
 }
 
 // --- Undo and finish. Both look at what is there first, so they can be run again after a kill. ---
@@ -191,12 +274,22 @@ async function startAgain(name, log) {
     }
 }
 
+/** Whether a running container's network parent runs, but was started after it: the network is lost until a restart. */
+async function hasLostNetwork(row) {
+    const [, ref] = /^container:(.+)/.exec(row.HostConfig?.NetworkMode ?? '') || [];
+    if (!ref) return false;
+    const parent = await findById(ref);
+    // Docker matches the start of any ID, and nothing can join a stopped container
+    if (!parent?.State?.Running || !(parent.Id === ref || parent.Name === `/${ref}`)) return false;
+    return Date.parse(row.State.StartedAt) < Date.parse(parent.State.StartedAt);
+}
+
 /**
  * Puts an old container back under its name, running if it was. A running one
- * that is older than its parent's start has lost the network, and is restarted.
+ * that has lost the network of its parent is restarted.
  * @returns {Promise<string|null>} what could not be put right, if anything
  */
-async function restore({ name, id, wasRunning }, parentStarted, log) {
+async function restore({ name, id, wasRunning }, log) {
     const old = await findById(id);
     // Whatever has the name now is all there is, so it stays
     if (!old) return `${name} cannot be put back: its old container has gone`;
@@ -213,7 +306,7 @@ async function restore({ name, id, wasRunning }, parentStarted, log) {
     }
     if (!wasRunning) return null;
     if (old.State.Running) {
-        if (!(Date.parse(old.State.StartedAt) < parentStarted)) return null;
+        if (!await hasLostNetwork(old)) return null;
         log(`stopping ${name}, to rejoin the network`);
         await stop(name, old);
     }
@@ -240,17 +333,11 @@ async function settleGroup(parent, containers, step) {
 /** Puts a group back. Resolves what could not be put right, for good; rejects if it is worth another try. */
 async function restoreGroup(parent, containers, log) {
     const problems = [];
-    let parentStarted = Number.NaN;
     await settleGroup(parent, containers, async (entry) => {
-        const problem = await restore(entry, parentStarted, log);
-        if (problem) {
-            log(problem);
-            problems.push(problem);
-        }
-        if (entry !== containers[0]) return;
-        const state = (await findByName(entry.name))?.State;
-        // Nothing can join the network of a stopped one
-        if (state?.Running) parentStarted = Date.parse(state.StartedAt);
+        const problem = await restore(entry, log);
+        if (!problem) return;
+        log(problem);
+        problems.push(problem);
     });
     return problems;
 }
@@ -268,7 +355,7 @@ async function removeOld({ name, id }, log) {
 const finishGroup = (parent, containers, log) => settleGroup(parent, containers, async (entry) => {
     const current = await findByName(entry.name);
     if (current && current.Id !== entry.id) return removeOld(entry, log);
-    log((await restore(entry, Number.NaN, log)) ?? `the new ${entry.name} has gone, the old one is back`);
+    log((await restore(entry, log)) ?? `the new ${entry.name} has gone, the old one is back`);
 });
 
 // --- Replace ---
@@ -278,6 +365,7 @@ async function swap({ name, wasRunning }, row, dependencies, log) {
         log(`stopping ${name}`);
         await stop(name, row);
     }
+    log(`renaming ${name} to ${aside(name)}`);
     await rename(name, aside(name));
     log(`creating ${name}`);
     const id = await create(row, dependencies);
@@ -290,11 +378,13 @@ async function swap({ name, wasRunning }, row, dependencies, log) {
 }
 
 /** The checks that need the group's turn, and its journal entry. Nothing has been changed until this resolves. */
-async function prepare(names, expectedId) {
-    const rows = await Promise.all(names.map(needContainer));
-    if (rows[0].Id !== expectedId) throw new Error('the container was recreated during the pull');
-    const blocker = blockerIn(rows);
-    if (blocker) throw new Error(blocker);
+async function prepare(names, before, beforeImage) {
+    const { rows, blocker } = await inspectGroup(names);
+    if (rows[0].Id !== before.Id) throw new Error('the container was recreated during the pull');
+    const hold = blocker ?? await firstHold(rows.slice(1));
+    if (hold) throw new Error(hold);
+    const images = [beforeImage, ...await Promise.all(rows.slice(1).map((row) => needImage(row.Image, row.Name.slice(1))))];
+    const sources = rows.map((row, i) => withoutImageDefaults(row, images[i]));
     const journal = readJournal();
     for (const name of names) {
         const earlier = Object.values(journal).some((group) => group.containers.some((entry) => entry.name === name));
@@ -304,7 +394,7 @@ async function prepare(names, expectedId) {
     }
     const containers = rows.map((row, i) => ({ name: names[i], id: row.Id, wasRunning: Boolean(row.State?.Running) }));
     writeJournal(names[0], { committed: false, containers });
-    return { rows, containers };
+    return { sources, containers };
 }
 
 async function undo(parent, containers, error, log) {
@@ -320,11 +410,11 @@ async function undo(parent, containers, error, log) {
 }
 
 /** Swaps every container of the group. Resolves why it failed, or null. */
-async function replaceGroup(names, expectedId, dependencies, log) {
-    const { rows, containers } = await prepare(names, expectedId);
+async function replaceGroup(names, before, beforeImage, dependencies, log) {
+    const { sources, containers } = await prepare(names, before, beforeImage);
     const [parent] = names;
     try {
-        for (const [i, entry] of containers.entries()) await swap(entry, rows[i], dependencies, log);
+        for (const [i, entry] of containers.entries()) await swap(entry, sources[i], dependencies, log);
         writeJournal(parent, { committed: true, containers });
     } catch (error) {
         return undo(parent, containers, error, log);
@@ -365,8 +455,8 @@ async function replace(name, log) {
     const blocker = blockerIn([before]);
     if (blocker) throw new Error(blocker);
     const ref = assertRef(before.Config?.Image);
-    if (!before.Image) throw new Error('cannot tell which image the container runs');
-    const preVersion = versionOf(await inspect('image', before.Image));
+    // Before the pull, which can take the tag and so the image away
+    const beforeImage = await needImage(before.Image, name);
 
     log(`pulling ${ref} for ${name}`);
     await change(['image', 'pull', ref], PULL_TIMEOUT_MS);
@@ -377,13 +467,13 @@ async function replace(name, log) {
     // Before the stop: the links are lost once the parent has gone
     const dependencies = await refreshDependencies();
     const names = groupOf(name, dependencies);
-    const failure = await inOrderAll(names.slice(1), () => whileReplacing(names, () => replaceGroup(names, before.Id, dependencies, log)));
+    const failure = await inOrderAll(names.slice(1), () => whileReplacing(names, () => replaceGroup(names, before, beforeImage, dependencies, log)));
     // The links are the new ones now; the next caller derives them again anyway
     await refreshDependencies().catch(() => {});
     if (failure) return { status: 'failed', reason: failure };
 
     await removeImage(before.Image, log);
-    return { status: 'updated', preVersion, postVersion: versionOf(pulled) };
+    return { status: 'updated', preVersion: versionOf(beforeImage), postVersion: versionOf(pulled) };
 }
 
 /**
@@ -434,7 +524,7 @@ async function recoverUnrecorded(name, log) {
     if (blocker) return log(`${aside(name)} stays: ${blocker}`);
     if (isUp(current) && await staysUp(current.Id)) return removeOld({ name, id: old.Id }, log);
     log(`no record of the update of ${name}: putting the old container back, not starting it`);
-    await restore({ name, id: old.Id, wasRunning: false }, Number.NaN, log);
+    await restore({ name, id: old.Id, wasRunning: false }, log);
 }
 
 const unfinishedNames = () => new Set(Object.values(readJournal()).flatMap((group) => group.containers.map((entry) => entry.name)));
@@ -470,4 +560,4 @@ const _setDelay = (upMs, createMs = ACTION_TIMEOUT_MS) => {
     createTimeoutMs = createMs;
 };
 
-module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, unfinished, replacing, reasonOf, _setDelay };
+module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, unfinished, replacing, updateBlocker, reasonOf, _setDelay };

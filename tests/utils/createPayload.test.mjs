@@ -45,6 +45,24 @@ describe('buildCreatePayload', () => {
         expect(payload.HostConfig.Mounts[1].VolumeOptions).toEqual({ NoCopy: true, Labels: null, DriverConfig: null });
     });
 
+    it('keeps an open stdin', () => {
+        const { payload } = buildCreatePayload(inspect({ Config: { OpenStdin: true, StdinOnce: true } }), {});
+        expect(payload).toMatchObject({ OpenStdin: true, StdinOnce: true });
+    });
+
+    it('does not mount a volume twice when its target is written with a trailing slash', () => {
+        const source = {
+            ...inspect({ HostConfig: { Binds: ['/host:/data/:ro'], Mounts: [{ Type: 'volume', Target: '/anon/' }] } }),
+            Mounts: [
+                { Type: 'volume', Name: 'one', Destination: '/data' },
+                { Type: 'volume', Name: 'two', Destination: '/anon' },
+            ],
+        };
+        const { HostConfig } = buildCreatePayload(source, {}).payload;
+        expect(HostConfig.Binds).toEqual(['/host:/data/:ro']);
+        expect(HostConfig.Mounts[0].Source).toBe('two');
+    });
+
     it('keeps device request options as an object', () => {
         const { payload } = buildCreatePayload(inspect({ HostConfig: { DeviceRequests: [{ Count: -1, Options: [] }] } }), {});
         expect(payload.HostConfig.DeviceRequests[0].Options).toEqual({});

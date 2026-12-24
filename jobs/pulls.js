@@ -6,16 +6,17 @@ const { restartWithDependencies } = require('../utils/containerActions');
 const { runStrict, runJson } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
 const registry = require('../utils/registry');
-const { skipReason } = require('../utils/safety');
+const { updateHold } = require('../utils/safety');
 const { isDue } = require('../utils/schedule');
-const { getContainerRows } = require('../utils/settings');
-const { SUFFIX, replaceContainer, recover, stopBlocker, unfinished, reasonOf } = require('./update');
+const { getContainerRow, getContainerRows } = require('../utils/settings');
+const { SUFFIX, replaceContainer, recover, stopBlocker, updateBlocker, unfinished, reasonOf } = require('./update');
 
 const MINUTE_MS = 60_000;
 const MAX_MISSED_MINUTES = 60;
 // The `updates` setting. 3 only records what was found.
 const UPDATE = 1;
 const NOTIFY = 2;
+const REPORTING = [UPDATE, NOTIFY];
 
 const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
@@ -74,16 +75,6 @@ function writePullEntry(name, regctlDigest, imageDigest) {
     writeJsonFile('pull', file);
 }
 
-/** Why an update may only be reported, or null. */
-async function holdReason({ name, image, age, minAge, settings }) {
-    if (minAge > 0 && age === null) return 'the age of the image is not known';
-    if (minAge > 0 && age < minAge) return `the image is ${age} days old, the minimum is ${minAge}`;
-    // Whatever overrideBlacklist says: updating a Dockwatch takes its own update container
-    if (image.includes('dockwatch')) return 'it is a Dockwatch';
-    if (skipReason(image, settings)) return 'its image is on the skip list';
-    return stopBlocker(name);
-}
-
 // --- Steps for one container ---
 
 async function restart(name, log) {
@@ -96,7 +87,7 @@ async function restart(name, log) {
 }
 
 /** @param {object} job {settings, log, askRegistry, found: {available, updated}} */
-async function check({ name, row }, { settings, log, askRegistry, found }) {
+async function check(name, { settings, log, askRegistry, found }) {
     const inspect = await inspectOne('container', name);
     if (inspect?.Name !== `/${name}`) return log(`${name}: gone`);
     const image = inspect.Config?.Image;
@@ -116,17 +107,23 @@ async function check({ name, row }, { settings, log, askRegistry, found }) {
     if (current === latest) return log(`${name}: ${image} is up to date`);
     log(`${name}: ${image} has an update`);
 
-    const mode = Number(row.updates);
-    if (mode !== UPDATE && mode !== NOTIFY) return;
-    const minAge = Number(row.minAge) || 0;
+    const planned = Number(getContainerRow(name)?.updates);
+    if (!REPORTING.includes(planned)) return;
     const age = await registry.ageDays(image, latest).catch((error) => {
         log(`${name}: age of ${image} unknown: ${error.message}`);
         return null;
     });
+    const blocker = planned === UPDATE ? await updateBlocker(name) : 'it was not set to update';
+
+    // Read only now: the steps above can take minutes, and the settings may have changed
+    const row = getContainerRow(name);
+    const mode = Number(row?.updates);
+    if (!REPORTING.includes(mode)) return;
+    const { minAge } = row;
     const notify = !row.disableNotifications;
 
     if (mode === UPDATE) {
-        const hold = await holdReason({ name, image, age, minAge, settings });
+        const hold = updateHold({ image, age, minAge, settings }) ?? blocker;
         if (hold) {
             log(`${name}: not updated, ${hold}`);
         } else {
@@ -179,7 +176,6 @@ async function run({ now, settings, log }) {
         const name = nameByHash.get(row.hash);
         return {
             name,
-            row,
             restart: Boolean(row.autoRestart) && wasDue(row.autoRestartFrequency, minutes, `${name}: restart`, log),
             check: Boolean(Number(row.updates)) && wasDue(row.frequency, minutes, `${name}: update check`, log),
         };
@@ -200,7 +196,7 @@ async function run({ now, settings, log }) {
     };
     for (const container of due) {
         if (container.restart) await attempt(container.name, () => restart(container.name, log));
-        if (container.check) await attempt(container.name, () => check(container, { settings, log, askRegistry, found }));
+        if (container.check) await attempt(container.name, () => check(container.name, { settings, log, askRegistry, found }));
     }
 
     return {

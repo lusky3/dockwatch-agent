@@ -29,8 +29,22 @@ function protectedReason(inspect) {
     if (isSelf(inspect)) return "it is this agent's own container";
     if (inspect.HostConfig?.AutoRemove) return 'Docker removes it when it stops';
     if (inspect.Config?.Labels?.['com.docker.swarm.service.id']) return 'it belongs to a swarm service';
+    if (inspect.State?.Paused) return 'it is paused';
     if (isDockerProxy(inspect)) return 'the agent may reach Docker through it';
     return null;
 }
 
-module.exports = { skipReason, isSelf, protectedReason };
+/**
+ * Why an image may only be reported and not applied, or null.
+ * @param {number|null} age  in days, null if not known
+ */
+function updateHold({ image, age, minAge, settings }) {
+    const minimum = Number(minAge) || 0;
+    if (minimum > 0 && age === null) return 'the age of the image is not known';
+    if (minimum > 0 && age < minimum) return `the image is ${age} days old, the minimum is ${minimum}`;
+    // Whatever overrideBlacklist says: updating a Dockwatch takes its own update container
+    if (image.includes('dockwatch')) return 'it is a Dockwatch';
+    return skipReason(image, settings) ? 'its image is on the skip list' : null;
+}
+
+module.exports = { skipReason, isSelf, protectedReason, updateHold };
