@@ -104,6 +104,8 @@ export function fakeHost(t) {
         if (command === 'inspect') {
             const refs = rest.slice(0, rest.indexOf('--format'));
             const missing = refs.filter((ref) => !host.find(ref));
+            // Only older API versions tell which MAC address was set by the user
+            if (args.at(-1).includes('MacAddress')) return missing.length ? gone(missing[0]) : { stdout: `${JSON.stringify(host.find(refs[0]).ownMac ?? null)}\n` };
             return {
                 code: missing.length ? 1 : 0,
                 stdout: lines(...refs.map(host.find).filter(Boolean)),
@@ -169,7 +171,7 @@ export function fakeHost(t) {
         const row = host.add(name, { id: `${created += 1}`.padStart(64, 'e'), image: body.Image, imageId: host.tags[body.Image] ?? sha('1'), running: false });
         // As sent, through JSON, so that a field the payload loses is lost here too
         const sent = JSON.parse(JSON.stringify(body));
-        Object.assign(row, { isNew: true, HostConfig: sent.HostConfig, Config: mergeConfig(sent, host.images[row.Image]?.Config ?? {}) });
+        Object.assign(row, { isNew: true, NetworkSettings: { Networks: sent.NetworkingConfig.EndpointsConfig ?? {} }, HostConfig: sent.HostConfig, Config: mergeConfig(sent, host.images[row.Image]?.Config ?? {}) });
         host.after(['API', 'create', name]);
         return { id: row.Id };
     };

@@ -7,11 +7,11 @@ let _exec = childProcess.execFile;
 
 /**
  * Run `docker <args>` without a shell. Resolves on any exit status; rejects only
- * when the binary itself cannot be run.
+ * when the binary itself cannot be run. `env` is added to the process's own.
  */
-function exec(args, { input, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+function exec(args, { input, env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     return new Promise((resolve, reject) => {
-        const child = _exec('docker', args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8' },
+        const child = _exec('docker', args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8', ...(env && { env: { ...process.env, ...env } }) },
             (error, stdout, stderr) => {
                 if (error && (error.code === 'ENOENT' || error.code === 'EACCES')) return reject(error);
                 let failure = '';

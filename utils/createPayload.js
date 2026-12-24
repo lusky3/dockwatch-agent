@@ -2,6 +2,7 @@
 // (develop, 76221fb): an Engine API create request built from inspect data.
 
 const path = require('node:path');
+const { isDerivedMac } = require('./macAddress');
 
 // PHP empty(): null, false, 0, '', [] and {}
 const isEmpty = (v) => !v || (typeof v === 'object' && Object.keys(v).length === 0);
@@ -22,6 +23,7 @@ function fixEndpoints(endpoints) {
         if (isEmpty(data.IPAMConfig)) data.IPAMConfig = {};
         // Docker errors on, or ignores, what inspect reports here
         data.DriverOpts = {};
+        if (isDerivedMac(data)) data.MacAddress = '';
     }
     return endpoints;
 }

@@ -169,6 +169,65 @@ describe('replaceContainer', () => {
     });
 });
 
+describe('the MAC address', () => {
+    const MAC = '9e:11:22:33:44:55';
+    const LEGACY = ['container', 'inspect', id('a'), '--format', '{{json (index .Config "MacAddress")}}'];
+    const macOf = (name, network) => host.find(name).NetworkSettings.Networks[network].MacAddress;
+    const withNetworks = (networks, fields) => {
+        const row = web(fields);
+        row.NetworkSettings.Networks = networks;
+        return row;
+    };
+
+    it('is not carried over when Docker generated it', async () => {
+        withNetworks({ bridge: { MacAddress: MAC } });
+        await replace('web');
+        expect(macOf('web', 'bridge')).toBeFalsy();
+        const call = t.calls.find((c) => c.args.join() === LEGACY.join());
+        expect(call.opts.env).toMatchObject({ DOCKER_API_VERSION: '1.44', PATH: process.env.PATH });
+    });
+
+    it.each([
+        ['running', { running: true }, MAC],
+        // Docker then reports none for the network
+        ['stopped', { running: false }, ''],
+    ])('is kept when it was set on a %s container', async (_, fields, shown) => {
+        withNetworks({ front: { MacAddress: shown } }, { network: 'front', ...fields }).ownMac = MAC;
+        await replace('web');
+        expect(macOf('web', 'front')).toBe(MAC);
+    });
+
+    it('finds the default network under its real name', async () => {
+        withNetworks({ bridge: { MacAddress: MAC } }, { network: 'default' });
+        await replace('web');
+        expect(macOf('web', 'bridge')).toBeFalsy();
+    });
+
+    it('is kept when Docker cannot tell who set it', async () => {
+        withNetworks({ bridge: { MacAddress: MAC } });
+        host.fail = (args) => args.join() === LEGACY.join() && 'client version 1.44 is too new';
+        expect((await replace('web')).status).toBe('updated');
+        expect(macOf('web', 'bridge')).toBe(MAC);
+    });
+
+    it('is kept when the network was given by ID, where Docker does not tell', async () => {
+        withNetworks({ front: { MacAddress: MAC, NetworkID: id('5') } }, { network: id('5') });
+        await replace('web');
+        expect(macOf('web', 'front')).toBe(MAC);
+    });
+
+    it('of a further network is kept, unless it comes from the IP address', async () => {
+        withNetworks({
+            bridge: { MacAddress: MAC },
+            set: { MacAddress: MAC, IPAddress: '172.18.0.5' },
+            derived: { MacAddress: '02:42:ac:12:00:05', IPAddress: '172.18.0.5' },
+        });
+        await replace('web');
+        expect(macOf('web', 'set')).toBe(MAC);
+        expect(macOf('web', 'derived')).toBeFalsy();
+    });
+});
+
 describe('a failed replacement', () => {
     const expectRestored = () => {
         expect(host.state()).toEqual({ web: true });

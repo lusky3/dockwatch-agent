@@ -17,6 +17,7 @@ const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
 const withoutImageDefaults = require('../utils/imageDefaults');
+const { withOwnMac } = require('../utils/macAddress');
 const { updating, whileUpdating } = require('../utils/pruneLock');
 const { protectedReason, updateHold } = require('../utils/safety');
 const { getSettings, getContainerRow } = require('../utils/settings');
@@ -379,7 +380,7 @@ async function prepare(names, before, beforeImage) {
     const hold = blocker ?? await firstHold(rows.slice(1));
     if (hold) throw new Error(hold);
     const images = [beforeImage, ...await Promise.all(rows.slice(1).map((row) => needImage(row.Image, row.Name.slice(1))))];
-    const sources = rows.map((row, i) => withoutImageDefaults(row, images[i]));
+    const sources = await Promise.all(rows.map((row, i) => withOwnMac(withoutImageDefaults(row, images[i]))));
     const journal = readJournal();
     for (const name of names) {
         const earlier = Object.values(journal).some((group) => group.containers.some((entry) => entry.name === name));
