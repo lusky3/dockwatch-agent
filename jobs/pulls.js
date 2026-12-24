@@ -70,8 +70,9 @@ async function restart(name, log) {
     const blocker = await stopBlocker(name);
     if (blocker) return log(`${name}: not restarted, ${blocker}`);
     log(`${name}: scheduled restart`);
-    for (const result of await restartWithDependencies(name)) {
-        log(result.ok ? `restarted ${result.name}` : `restart of ${result.name} failed: ${reasonOf(result.error)}`);
+    for (const result of await restartWithDependencies(name, () => stopBlocker(name))) {
+        if (result.skipped) log(`${result.name}: not restarted, ${result.error}`);
+        else log(result.ok ? `restarted ${result.name}` : `restart of ${result.name} failed: ${reasonOf(result.error)}`);
     }
 }
 

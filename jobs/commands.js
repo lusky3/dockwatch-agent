@@ -51,35 +51,55 @@ const removesNetworks = ({ command, parameters }) => command === 'docker/network
 // What a shell command does cannot be told, so none is run in the agent
 const STOPPING = ['docker/container/stop', 'docker/container/restart', 'docker/container/shell'];
 
-// These stop a container for a moment, or pull an image before a container uses it
-const HOLDS_PRUNES = ['docker/container/restart', 'docker/compose/command'];
+const RESTART = 'docker/container/restart';
+const isRef = (container) => typeof container === 'string' && container !== '' && !container.startsWith('-');
 
-/** Whether a compose command could stop this container. Its project is not known, only the names given. */
-function composeReaches(inspect, { container, parameters }) {
-    const labels = inspect.Config?.Labels ?? {};
-    const service = labels['com.docker.compose.service'];
-    // `down` takes those that depend on a service along
-    const parents = String(labels['com.docker.compose.depends_on'] ?? '').split(',').map((parent) => parent.split(':')[0]);
-    const own = new Set([inspect.Name.slice(1), service, ...parents].filter(Boolean));
+const composeLabel = (inspect, key) => String(inspect.Config?.Labels?.[`com.docker.compose.${key}`] ?? '');
+
+/** `service` and everything `next(name)` leads to from it. */
+function reachable(service, next) {
+    const names = new Set([service]);
+    // A set also visits what is added on the way
+    for (const name of names) next(name).forEach((other) => names.add(other));
+    return names;
+}
+
+/** Whether a compose command could stop this container, one of `all`. Its project is not known, only the names given. */
+function composeReaches(inspect, all, { container, parameters }) {
+    const service = composeLabel(inspect, 'service');
+    const project = composeLabel(inspect, 'project');
+    const links = all.filter((other) => service && composeLabel(other, 'project') === project).flatMap((other) => composeLabel(other, 'depends_on')
+        .split(',').filter(Boolean).map((parent) => ({ from: composeLabel(other, 'service'), to: parent.split(':')[0] })));
     const words = wordsOf(parameters).flatMap((word) => word.split('='));
-    if ([container, ...words].some((word) => own.has(word))) return true;
+
+    // `down` takes along what depends on a service, and these what a service depends on
+    const reaching = new Set([inspect.Name.slice(1), ...reachable(service, (name) => links.filter(({ from }) => from === name).map(({ to }) => to))]);
+    if (words.some((word) => ['up', 'create', 'run'].includes(word))) {
+        for (const name of reachable(service, (other) => links.filter(({ to }) => to === other).map(({ from }) => from))) reaching.add(name);
+    }
+    reaching.delete('');
+    if ([container, ...words].some((word) => reaching.has(word))) return true;
     if (!service || !words.includes('--remove-orphans')) return false;
     // A file of the same project may not have the agent in it, which makes it an orphan
     const flag = words.findIndex((word) => ['-p', '--project-name'].includes(word));
-    return flag < 0 || words[flag + 1] === labels['com.docker.compose.project'];
+    return flag < 0 || words[flag + 1] === project;
 }
+
+/** Inspect data, or undefined if there is no such container. */
+const inspectTarget = async (container) => JSON.parse(await runJson(['container', 'inspect', container], { strict: true }))[0];
 
 /** Why the command must not be run, or null. Rejects if Docker cannot say what it is aimed at. */
 async function selfBlocker(entry) {
     const { command, container } = entry;
     // The handler refuses these
-    if (typeof container !== 'string' || !container || container.startsWith('-')) return null;
+    if (!isRef(container)) return null;
     if (STOPPING.includes(command)) {
-        const [target] = JSON.parse(await runJson(['container', 'inspect', container], { strict: true }));
+        const target = await inspectTarget(container);
         return target && isSelf(target) ? "it is this agent's own container" : null;
     }
     if (command !== 'docker/compose/command') return null;
-    const reached = (await listAll()).some((inspect) => isSelf(inspect) && composeReaches(inspect, entry));
+    const all = await listAll();
+    const reached = all.some((inspect) => isSelf(inspect) && composeReaches(inspect, all, entry));
     return reached ? "it can stop this agent's own container" : null;
 }
 
@@ -158,7 +178,16 @@ async function execute(entry, log) {
         // Docker's own failures come back this way too, as error text
         log(`${what}: answered, ${size} characters (output withheld)`);
     };
-    if (HOLDS_PRUNES.includes(command)) return whileUpdating(send);
+    if (command === RESTART && isRef(container)) {
+        const wasRunning = (await inspectTarget(container))?.State?.Running;
+        return whileUpdating(async () => {
+            // The wait for a prune can take minutes
+            const target = wasRunning && await inspectTarget(container);
+            return target && !target.State?.Running ? log(`${what} not run: it was stopped meanwhile`) : send();
+        });
+    }
+    // It can pull an image before a container uses it, or stop one for a moment
+    if (command === 'docker/compose/command') return whileUpdating(send);
     return removesNetworks(entry) ? unlessUpdating(send, (reason) => log(`${what} not run: ${reason}`)) : send();
 }
 

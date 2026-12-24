@@ -377,6 +377,47 @@ describe('a failed replacement', () => {
         expectRestored();
     });
 
+    describe('of which one member cannot be started', () => {
+        const unwell = (name) => { host.fail = (args) => args[1] === 'start' && args[2] === name && !host.find(name).isNew && 'device busy'; };
+
+        it('leaves another alone that has run again and was then stopped or renamed', async () => {
+            withDependents();
+            host.add('leaf', { id: id('9'), image: 'dep:1', imageId: sha('3'), network: `container:${id('a')}` });
+            host.crashing.add('leaf');
+            unwell('dep');
+            await replace('web');
+            expect(host.state()).toEqual({ web: true, dep: false, idle: false, leaf: true });
+            host.find('leaf').State.Running = false;
+            host.find('web').State.Running = false;
+            t.calls.length = 0;
+            await recover(log);
+            expect(host.state()).toEqual({ web: false, dep: false, idle: false, leaf: false });
+            expect(host.changes().every((a) => a.at(-1) === 'dep')).toBe(true);
+
+            host.find('web').State.Running = true;
+            host.fail = () => null;
+            await recover(log);
+            expect(host.state()).toEqual({ web: true, dep: true, idle: false, leaf: false });
+            expect(journal()).toBeNull();
+        });
+
+        it('still brings a running dependent back to the network of a parent that starts later', async () => {
+            withDependents();
+            host.onCreate = () => { throw new Error('invalid mount'); };
+            unwell('web');
+            await replace('web');
+            expect(host.state()).toEqual({ web: false, dep: true, idle: false });
+            // Stopped to rejoin, it is to run again, however often that takes
+            let refusals = 2;
+            host.fail = (args) => args[1] === 'start' && args[2] === 'dep' && refusals-- > 0 && 'device busy';
+            await recover(log);
+            expect(host.state()).toEqual({ web: true, dep: false, idle: false });
+            await recover(log);
+            expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+            expect(journal()).toBeNull();
+        });
+    });
+
     it('starts a dependent once its parent can be started', async () => {
         withDependents();
         host.crashing.add('dep');

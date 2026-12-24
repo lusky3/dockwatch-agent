@@ -139,6 +139,33 @@ describe("the agent's own container", () => {
         expect(logged()).toContain("not run: it can stop this agent's own container");
     });
 
+    describe('in a project with others', () => {
+        // agent -> proxy -> db, and ui -> api -> agent
+        const service = (name, char, needs, project = 'tools') => ({ Id: char.repeat(64), Name: `/${project}-${name}-1`, Config: { Labels: {
+            'com.docker.compose.project': project, 'com.docker.compose.service': name,
+            'com.docker.compose.depends_on': needs.map((need) => `${need}:service_started:false`).join(','),
+        } } });
+        const ALL = [SELF, service('proxy', 'c', ['db']), service('db', 'd', ['db']), service('api', 'e', ['watcher']), service('ui', 'f', ['api', 'cache']),
+            service('proxy', '1', ['elsewhere'], 'shop')];
+        beforeEach(() => t.docker((args) => {
+            if (args[0] === 'ps') return { stdout: ALL.map((c) => `${c.Id}\n`).join('') };
+            return args[1] === 'inspect' ? { stdout: lines(...ALL) } : {};
+        }));
+        const compose = async (container, parameters) => {
+            await job({ a: command({ command: 'docker/compose/command', container, parameters }) });
+            return ran().length;
+        };
+
+        it.each([['db', 'down'], ['cache', '-f /c.yml rm -fs db'], ['api', 'up -d'], ['ui', 'up -d'], ['ui', 'create'], ['ui', 'run'], ['cache', 'up -d ui']])('is not touched through %s: %s', async (container, parameters) => {
+            expect(await compose(container, parameters)).toBe(0);
+            expect(logged()).toContain("it can stop this agent's own container");
+        });
+
+        it.each([['ui', 'down'], ['api', 'restart'], ['cache', 'up -d'], ['elsewhere', 'down']])('does not hold back %s: %s', async (container, parameters) => {
+            expect(await compose(container, parameters)).toBe(1);
+        });
+    });
+
     it.each(['up -d', '-p shop up -d --remove-orphans', '--project-name=shop down --remove-orphans'])('does not hold back other compose commands: %s', async (parameters) => {
         await job({ a: command({ command: 'docker/compose/command', parameters }) });
         expect(ran()).toHaveLength(1);
@@ -170,6 +197,23 @@ it.each([['docker/container/restart', ''], ['docker/compose/command', 'restart']
     expect(seen.length).toBeGreaterThan(0);
     expect(seen).not.toContain(false);
     expect(update.updating()).toBe(false);
+});
+
+describe('a restart command that waited for a prune', () => {
+    it.each([['was stopped meanwhile', true, 0], ['was stopped before', false, 2]])('for a container that %s', async (_, before, count) => {
+        const { whilePruning } = require('../../utils/pruneLock.js');
+        let Running = before;
+        t.docker((args) => (args[1] === 'inspect' ? { stdout: lines({ Id: 'b'.repeat(64), Name: '/web', State: { Running } }) } : {}));
+        let release;
+        const pruned = whilePruning(() => new Promise((resolve) => { release = resolve; }));
+        const done = job({ a: command({ command: 'docker/container/restart' }) });
+        await new Promise((resolve) => { setTimeout(resolve, 20); });
+        Running = false;
+        release();
+        await Promise.all([pruned, done]);
+        expect(ran()).toHaveLength(count);
+        if (!count) expect(logged()).toContain('web not run: it was stopped meanwhile');
+    });
 });
 
 describe('the log', () => {

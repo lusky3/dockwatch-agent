@@ -204,9 +204,9 @@ describe('restartWithDependencies', () => {
 
         it('holds prunes off from before the first stop until the last start', async () => {
             const seen = [];
-            t.docker((args) => { seen.push(updating()); return host(...VPN)(args); });
+            t.docker((args) => { if (args[1] === 'restart') seen.push(updating()); return host(...VPN)(args); });
             await actions.restartWithDependencies('vpn');
-            expect(new Set(seen)).toEqual(new Set([true]));
+            expect(seen).toEqual([true, true, true]);
             expect(updating()).toBe(false);
         });
 
@@ -217,7 +217,7 @@ describe('restartWithDependencies', () => {
             const pruned = whilePruning(() => new Promise((resolve) => { release = resolve; }));
             const restart = actions.restartWithDependencies('plain');
             await settle();
-            expect(t.args()).toEqual([]);
+            expect(changes()).toEqual([]);
             await actions.inOrder('plain', async () => {});
             release();
             await Promise.all([pruned, restart]);

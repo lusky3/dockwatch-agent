@@ -200,29 +200,47 @@ async function restart(name) {
  * They stay as they are if the container itself fails or does not stay up: stopped,
  * they could not join it again.
  * Queues each, so do not call it from inOrder(). Holds prunes off, which would
- * take the network of a container that is stopped for a moment.
- * @returns {Promise<{name: string, ok: boolean, error: string|null}[]>}
+ * take the network of a container that is stopped for a moment. The wait for one can
+ * take minutes: what is stopped in that time stays so.
+ * @param {() => Promise<string|null>} [recheck]  asked right before the restart, why
+ *   the container must be left alone after all. It must not call inOrder().
+ * @returns {Promise<{name: string, ok: boolean, error: string|null, skipped?: true}[]>}
+ *   `skipped` if it was left alone. If that is the container itself, it is the only result.
  */
-const restartWithDependencies = async (name) => whileUpdating(() => restartAll(assertRef(name)));
+async function restartWithDependencies(name, recheck = async () => null) {
+    const names = [assertRef(name), ...dependentsIn(await refreshDependencies(), name)];
+    const wasRunning = new Set();
+    for (const target of names) if ((await look(target))?.State?.Running) wasRunning.add(target);
+    return whileUpdating(() => restartAll(name, wasRunning, recheck));
+}
 
-async function restartAll(name) {
+const dependentsIn = (dependencies, name) => (dependencies[name]?.containers || []).filter((dependent) => !isAside(dependent));
+
+async function restartAll(name, wasRunning, recheck) {
+    const attempt = (target, check) => inOrder(target, async () => {
+        let reason = await check?.();
+        const now = wasRunning.has(target) && await look(target);
+        if (!reason && now && !now.State?.Running) reason = `${target} was stopped meanwhile`;
+        if (reason) return { name: target, ok: false, error: reason, skipped: true };
+        const error = await restart(target);
+        return { name: target, ok: !error, error };
+    });
     const dependencies = await refreshDependencies();
     const results = [];
     try {
-        const error = await inOrder(name, () => restart(name));
-        results.push({ name, ok: !error, error });
-        const dependents = (dependencies[name]?.containers || []).filter((dependent) => !isAside(dependent));
-        if (!dependents.length) return results;
+        const first = await attempt(name, recheck);
+        results.push(first);
+        const dependents = dependentsIn(dependencies, name);
+        if (first.skipped || !dependents.length) return results;
 
-        let reason = error && `not restarted, because ${name} was not`;
+        let reason = first.error && `not restarted, because ${name} was not`;
         if (!reason) {
             // A crash loop looks up right after a start
             await pause();
             if (!isUp(await look(name))) reason = `not restarted, because ${name} is not up`;
         }
         for (const target of dependents) {
-            const failure = reason || await inOrder(target, () => restart(target));
-            results.push({ name: target, ok: !failure, error: failure });
+            results.push(reason ? { name: target, ok: false, error: reason } : await attempt(target));
         }
     } finally {
         clearCache();

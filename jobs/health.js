@@ -35,31 +35,40 @@ async function updatingDependent(name, id) {
     return null;
 }
 
+/** Why a container must not be restarted now, with what restart() returns then, or null. */
+async function holdOf(name, id) {
+    const blocker = await update.stopBlocker(name);
+    if (blocker) return { reason: `not restarted, ${blocker}`, result: 0 };
+    const updating = await updatingDependent(name, id);
+    if (updating) return { reason: `not restarted, ${updating}, which uses its network, is being updated`, result: 0 };
+    // The list can be minutes old by now, and an earlier restart may have covered this one
+    if (!isUnhealthy(await inspectNow(name))) return { reason: 'no longer running and unhealthy, left alone', result: null };
+    return null;
+}
+
 /**
  * Restarts a container and those on its network. Returns when, 0 if it was not
  * restarted, or null if it turns out not to need it.
  */
 async function restart(name, id, log) {
     try {
-        const blocker = await update.stopBlocker(name);
-        if (blocker) {
-            log(`${name}: not restarted, ${blocker}`);
-            return 0;
+        let hold = await holdOf(name, id);
+        let results = [];
+        if (!hold) {
+            log(`${name}: restarting, it is unhealthy`);
+            // Asked again, as it may have to wait for a prune first
+            results = await restartWithDependencies(name, async () => {
+                hold = await holdOf(name, id);
+                return hold?.reason;
+            });
         }
-        const updating = await updatingDependent(name, id);
-        if (updating) {
-            log(`${name}: not restarted, ${updating}, which uses its network, is being updated`);
-            return 0;
+        if (hold) {
+            log(`${name}: ${hold.reason}`);
+            return hold.result;
         }
-        // The list can be minutes old by now, and an earlier restart may have covered this one
-        if (!isUnhealthy(await inspectNow(name))) {
-            log(`${name}: no longer running and unhealthy, left alone`);
-            return null;
-        }
-        log(`${name}: restarting, it is unhealthy`);
-        const results = await restartWithDependencies(name);
         for (const result of results) {
-            log(result.ok ? `restarted ${result.name}` : `restart of ${result.name} failed: ${update.reasonOf(result.error)}`);
+            if (result.skipped) log(`${result.name}: not restarted, ${result.error}`);
+            else log(result.ok ? `restarted ${result.name}` : `restart of ${result.name} failed: ${update.reasonOf(result.error)}`);
         }
         // The first is the container itself
         return results[0].ok ? epoch() : 0;

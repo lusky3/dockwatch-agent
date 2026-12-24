@@ -100,7 +100,9 @@ async function create(inspectData, dependencies) {
     }
 }
 
-// --- Journal: {parent: {committed, containers: [{name, id, wasRunning}]}}, the parent first ---
+// --- Journal: {parent: {committed, containers: [{name, id, wasRunning, settled}]}}, the parent first ---
+// `settled`: it is as it was before the update, but another of the group is not
+// yet. If it is stopped from then on, someone wanted that.
 
 const isEntry = (entry) => typeof entry?.name === 'string' && typeof entry.id === 'string';
 const isGroup = (group) => Array.isArray(group?.containers) && group.containers.length > 0 && group.containers.every(isEntry);
@@ -290,10 +292,13 @@ async function hasLostNetwork(row) {
  * Puts an old container back under its name, running if it was. A running one
  * that has lost the network of its parent is restarted. Rejects if it is worth
  * another try.
+ * @param {() => void} [unsettle]  called before a settled one is stopped
  * @returns {Promise<string|null>} what could not be put right for good, if anything
  */
-async function restore({ name, id, wasRunning }, log) {
+async function restore(entry, log, unsettle = () => {}) {
+    const { name, id, wasRunning } = entry;
     const old = await findById(id);
+    if (entry.settled && (!old?.State.Running || old.Name !== `/${name}`)) return null;
     // Whatever has the name now is all there is, so it stays
     if (!old) return `${name} cannot be put back: its old container has gone`;
     // Until it is set aside, the name is the old container's own
@@ -310,6 +315,8 @@ async function restore({ name, id, wasRunning }, log) {
     if (!wasRunning) return null;
     if (old.State.Running) {
         if (!await hasLostNetwork(old)) return null;
+        // From here on it is this that has stopped it
+        unsettle();
         log(`stopping ${name}, to rejoin the network`);
         await stop(name, old);
     }
@@ -319,26 +326,39 @@ async function restore({ name, id, wasRunning }, log) {
 
 /**
  * Runs step for every container of a group, past failures, and then drops the
- * group from the journal. Rejects, keeping it there, if any step failed.
+ * group from the journal. If any step failed it rejects and keeps the group there,
+ * with the others marked as settled.
  */
 async function settleGroup(parent, containers, step) {
     const errors = [];
+    const done = [];
+    const save = () => writeJournal(parent, { ...readJournal()[parent], containers });
+    const unsettle = (entry) => () => {
+        if (!entry.settled) return;
+        entry.settled = false;
+        save();
+    };
     for (const entry of containers) {
         try {
-            await step(entry);
+            await step(entry, unsettle(entry));
+            done.push(entry);
         } catch (error) {
             errors.push(`${entry.name}: ${reasonOf(error)}`);
         }
     }
-    if (errors.length) throw new Error(errors.join('; '));
+    if (errors.length) {
+        for (const entry of done) entry.settled = true;
+        if (done.length) save();
+        throw new Error(errors.join('; '));
+    }
     writeJournal(parent, null);
 }
 
 /** Puts a group back. Resolves what could not be put right, for good; rejects if it is worth another try. */
 async function restoreGroup(parent, containers, log) {
     const problems = [];
-    await settleGroup(parent, containers, async (entry) => {
-        const problem = await restore(entry, log);
+    await settleGroup(parent, containers, async (entry, unsettle) => {
+        const problem = await restore(entry, log, unsettle);
         if (!problem) return;
         log(problem);
         problems.push(problem);
@@ -356,10 +376,12 @@ async function removeOld({ name, id }, log) {
 }
 
 /** Removes the old containers of a complete update. */
-const finishGroup = (parent, containers, log) => settleGroup(parent, containers, async (entry) => {
+const finishGroup = (parent, containers, log) => settleGroup(parent, containers, async (entry, unsettle) => {
     const current = await findByName(entry.name);
     if (current && current.Id !== entry.id) return removeOld(entry, log);
-    log((await restore(entry, log)) ?? `the new ${entry.name} has gone, the old one is back`);
+    const { settled } = entry;
+    const problem = await restore(entry, log, unsettle);
+    if (!settled) log(problem ?? `the new ${entry.name} has gone, the old one is back`);
 });
 
 // --- Replace ---

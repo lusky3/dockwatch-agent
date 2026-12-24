@@ -84,11 +84,11 @@ The paused, `--rm`, swarm, shared namespace and socket proxy rules, and the agen
 - Volumes: **only unnamed ones** that no container uses. Named volumes are never pruned, unlike in Dockwatch itself. This needs Docker API 1.42 (Docker 23) or later. With an older one volumes are not pruned at all, because Docker would remove named ones too.
 - Networks: those that no container uses.
 
-Nothing is pruned while an update or a scheduled or health restart is running, or while an update is unfinished. The log of `prune` then says so and names the containers.
+Nothing is pruned while an update, a scheduled or health restart, or a scheduled restart or Compose command is running, or while an update is unfinished. The log of `prune` then says why. It names the containers if an update has yet to be finished or undone.
 
 ### Scheduled commands
 
-A command that could stop the agent itself is refused: a stop, a restart or a shell command aimed at its own container, and a Compose command that names it, its service or a service it depends on. So is a Compose command with `--remove-orphans`, unless `-p` names a project other than the agent's.
+A command that could stop the agent itself is refused: a stop, a restart or a shell command aimed at its own container, and a Compose command that names it, its service or a service it depends on, directly or through others. `up`, `create` and `run` are also refused for a service that depends on the agent, since Compose may recreate the agent for it. So is a Compose command with `--remove-orphans`, unless `-p` names a project other than the agent's.
 
 A Compose command that can remove volumes is refused: one with `-v`, `--volumes`, `-y` or `--yes`. The output of commands is not logged, only whether they were answered and how long the answer was, since it can contain secrets.
 
@@ -96,7 +96,7 @@ A Compose command that can remove volumes is refused: one with `-v`, `--volumes`
 
 - An update that fails is tried again each time the schedule comes round, with a short outage each time. Set such a container to check only until the image is fixed.
 - A failed update is announced only as "update available". The reason is in the log of `pulls`.
-- If the old container cannot be started after a failed update, the agent tries again on each run of `pulls`. Until it runs, or you remove it, that container is not updated and nothing is pruned.
+- If the old container cannot be started after a failed update, the agent tries again on each run of `pulls`. Until it runs, or you remove it, that container and those updated with it are not updated, and nothing is pruned. One of those that runs again and that you then stop is left stopped.
 - A container that starts to fail more than 5 seconds after its update is not put back.
 - When the clocks go back, a job set for the repeated hour runs twice. When they go forward, one set for the skipped hour does not run that day.
 - A container that is on several networks keeps the MAC addresses it had on all but the first, including those Docker generated.

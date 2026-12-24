@@ -51,6 +51,19 @@ beforeEach(() => {
     host = fakeHost(t);
 });
 
+/** Runs the job up to where it waits for a prune, changes something, and lets it go on. */
+async function meanwhile(start, change) {
+    const { whilePruning } = require('../../utils/pruneLock.js');
+    let release;
+    const pruned = whilePruning(() => new Promise((resolve) => { release = resolve; }));
+    const done = start();
+    await new Promise((resolve) => { setTimeout(resolve, 60); });
+    change();
+    release();
+    await pruned;
+    return done;
+}
+
 it('is registered with the scheduler', () => {
     expect(JOBS.find((j) => j.name === 'health')).toMatchObject({ ...SCHEDULES.health, run });
 });
@@ -238,6 +251,33 @@ describe('just before a restart', () => {
         expect(restarts()).toEqual([]);
         expect(stored()).toEqual({});
         expect(logged()).toContain('web: no longer running and unhealthy');
+    });
+});
+
+describe('after waiting for a prune', () => {
+    it.each([
+        ['one that was stopped', () => { host.find('web').State.Running = false; }],
+        ['one that recovered', () => setHealth('web', 'healthy')],
+    ])('leaves alone, and does not report, %s', async (_, change) => {
+        add('web');
+        expect(await meanwhile(job, change)).toEqual({ notifications: [] });
+        expect(restarts()).toEqual([]);
+        expect(stored()).toEqual({});
+        expect(logged()).toContain('no longer running and unhealthy');
+    });
+
+    it('does not restart one that must not be stopped now', async () => {
+        add('web');
+        expect(await meanwhile(job, () => { host.find('web').State.Paused = true; })).toEqual({ notifications: [alert('web', 0)] });
+        expect(restarts()).toEqual([]);
+    });
+
+    it('does not start a dependent that was stopped', async () => {
+        const web = add('web');
+        add('dep', { status: 'healthy', network: `container:${web.Id}` });
+        await meanwhile(job, () => { host.find('dep').State.Running = false; });
+        expect(restarts()).toEqual(['web']);
+        expect(logged()).toContain('dep was stopped meanwhile');
     });
 });
 

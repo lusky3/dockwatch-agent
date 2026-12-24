@@ -352,6 +352,19 @@ describe('schedules', () => {
     });
 });
 
+/** Runs the job up to where it waits for a prune, changes something, and lets it go on. */
+async function meanwhile(start, change) {
+    const { whilePruning } = require('../../utils/pruneLock.js');
+    let release;
+    const pruned = whilePruning(() => new Promise((resolve) => { release = resolve; }));
+    const done = start();
+    await new Promise((resolve) => { setTimeout(resolve, 60); });
+    change();
+    release();
+    await pruned;
+    return done;
+}
+
 describe('scheduled restarts', () => {
     const restart = { autoRestart: 1, updates: 0 };
 
@@ -364,6 +377,26 @@ describe('scheduled restarts', () => {
         pulls._reset();
         await run(at(4, 30));
         expect(host.changes().slice(0, 2)).toEqual([['container', 'restart', 'web'], ['container', 'restart', 'dep']]);
+    });
+
+    it('does not start a container that was stopped while it waited for a prune', async () => {
+        outdated('web', {}, restart);
+        await meanwhile(run, () => { host.find('web').State.Running = false; });
+        expect(host.changes()).toEqual([]);
+        expect(logged()).toContain('web was stopped meanwhile');
+    });
+
+    it('checks again whether the container may be stopped', async () => {
+        outdated('web', {}, restart);
+        await meanwhile(run, () => { host.find('web').State.Paused = true; });
+        expect(host.changes()).toEqual([]);
+        expect(logged()).toContain('web: not restarted, web must not be stopped: it is paused');
+    });
+
+    it('starts a container that was stopped before', async () => {
+        outdated('web', { running: false }, restart);
+        await run();
+        expect(host.changes()).toEqual([['container', 'restart', 'web']]);
     });
 
     it('does not restart without autoRestart', async () => {
