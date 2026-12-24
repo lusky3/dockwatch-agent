@@ -24,12 +24,15 @@ async function inspectNow(name) {
 }
 
 /** Whether a network mode leads to the container, also through others. */
-async function usesNetworkOf(mode, name, id) {
+async function usesNetworkOf(mode, name, id, seen = new Set()) {
     const ref = /^container:(.+)/.exec(mode ?? '')?.[1];
     if (!ref) return false;
     if (ref === id || ref === name) return true;
+    // Going by names, two can be attached to each other
+    if (seen.has(ref)) return false;
+    seen.add(ref);
     const [parent] = JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }));
-    return usesNetworkOf(parent?.HostConfig?.NetworkMode, name, id);
+    return usesNetworkOf(parent?.HostConfig?.NetworkMode, name, id, seen);
 }
 
 /** A container being updated that uses the network of `name`, if there is one. */

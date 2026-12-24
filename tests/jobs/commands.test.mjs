@@ -154,6 +154,7 @@ describe("the agent's own container", () => {
         it.each([
             ['down', '-f /c.yml -p tools'], ['stop', '--project-name=tools'], ['restart', '-ptools'], ['kill', '-p "tools"'], ['up', '-p tools'],
             ['--remove-orphans', '-p tools down'], ['10', '-p tools stop -t'], ['--force', '-p tools rm -s'], ['down', '--some-new-flag x -p shop'],
+            ['watcher', '-p tools run --rm'], ['true', '-p tools run --rm -T watcher'], ['--no-color', '-p tools up -d'], ['10', '-p tools up -d --wait-timeout'],
         ])('is not touched by %s after %s', async (container, parameters) => {
             project('tools');
             expect(await compose(container, parameters)).toBe(0);
@@ -165,7 +166,9 @@ describe("the agent's own container", () => {
             expect(t.args()).toContainEqual(['compose', '-f', '/c.yml', '--profile', 'all', 'config', '--format', 'json']);
         });
 
-        it.each([['down', '-p shop'], ['ps', '-p tools'], ['pull', '-p tools'], ['web', '-p tools up -d'], ['web', '-p tools stop -t 10'], ['web', '-p tools rm -fs']])('does not hold back %s after %s', async (container, parameters) => {
+        it.each([['down', '-p shop'], ['ps', '-p tools'], ['pull', '-p tools'], ['web', '-p tools up -d'], ['web', '-p tools stop -t 10'], ['web', '-p tools rm -fs'],
+            ['backup', '-p tools run --rm'], ['backup', '-p tools run --rm -T'], ['db', '-p tools up -d --no-color'], ['db', '-p tools up -dV --quiet-build --no-log-prefix'],
+        ])('does not hold back %s after %s', async (container, parameters) => {
             project('tools');
             expect(await compose(container, parameters)).toBe(1);
         });

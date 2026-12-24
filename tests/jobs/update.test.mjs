@@ -115,6 +115,32 @@ describe('replaceContainer', () => {
         expect(host.changes()).toEqual([PULL]);
     });
 
+    describe('the journal', () => {
+        afterEach(() => vi.restoreAllMocks());
+        const isDir = (fd) => fs.fstatSync(fd).isDirectory();
+
+        it('is flushed to disk, its name included, before the first stop', async () => {
+            web();
+            const steps = [];
+            const { fsyncSync, renameSync } = fs;
+            vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => { steps.push(isDir(fd) ? 'directory' : 'file'); return fsyncSync(fd); });
+            vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => { if (to === JOURNAL) steps.push('rename'); return renameSync(from, to); });
+            host.after = (args) => { if (args[1] === 'stop') steps.push('stop'); };
+            await replace('web');
+            expect(steps.slice(0, 4)).toEqual(['file', 'rename', 'directory', 'stop']);
+        });
+
+        it('does without the flush of its directory where that is not supported', async () => {
+            web();
+            const { fsyncSync } = fs;
+            vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+                if (isDir(fd)) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+                return fsyncSync(fd);
+            });
+            expect((await replace('web')).status).toBe('updated');
+        });
+    });
+
     it('touches nothing when a container was set aside earlier', async () => {
         web();
         host.add('web-dwa-old', { id: id('d'), running: false });

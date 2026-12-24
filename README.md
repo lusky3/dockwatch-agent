@@ -59,6 +59,8 @@ Schedules use the time zone in `TZ`. When it is unset, that is UTC in the Docker
 
 To turn a job off, disable its task in Dockwatch. `backup` has no such switch. For a single container, set its updates to ignore, and turn off its scheduled restart and its restart when unhealthy. To see what a job did, read its log in Dockwatch (`crons/<job>`) or the container's output.
 
+A scheduled compose command that can stop containers and names no service, such as `down`, is refused if it is for the agent's own project or if its project cannot be determined.
+
 ### Updates
 
 The old container is stopped and renamed to `<name>-dwa-old`. It is removed only once the new one has started and stayed up for 5 seconds. If that fails, the old one is put back and started. An update cut short by a restart of the agent is finished or undone at the next start, going by the record the agent keeps of it. A `<name>-dwa-old` without such a record is only reported, and `<name>` is not updated while it exists.
@@ -66,6 +68,8 @@ The old container is stopped and renamed to `<name>-dwa-old`. It is removed only
 - **New image defaults apply.** Your own settings are kept: environment, command, labels, ports, networks and volumes, unnamed ones included. What was the same as the old image's default is left to the new image, so a changed command or variable in the new image takes effect. This also means that a setting of yours that equals the old default follows the new one. (Dockwatch itself keeps the old image's values.)
 - **Containers that use another's network** (`network_mode: container:` or `service:`) are recreated with it. If one of them fails, all of them are put back.
 - A stopped container is updated and stays stopped.
+
+If new containers are set to update automatically, a container the agent already knew that has no settings of its own gets none and is not checked for updates until you choose them in Dockwatch.
 
 An update is only reported, not applied, for:
 

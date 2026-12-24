@@ -240,6 +240,14 @@ describe('a parent with dependents', () => {
         expect(logged()).toContain('vpn: not restarted, side, which uses its network, is being updated');
     });
 
+    it('is restarted when the one being updated is in a circle of networks without it', async () => {
+        parent();
+        add('app', { status: null, network: 'container:side' });
+        add('side', { status: null, network: 'container:app' });
+        await updating('app');
+        expect(restarts()).toEqual(['vpn']);
+    });
+
     it('is restarted while an unrelated container is being updated', async () => {
         parent();
         add('app', { status: null });

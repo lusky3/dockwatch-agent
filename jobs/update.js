@@ -118,6 +118,19 @@ function readJournal() {
     return Object.fromEntries(Object.entries(stored ?? {}).filter(([, group]) => isGroup(group)));
 }
 
+/** Makes a rename last through a power cut. Not every file system can, which is no reason to refuse updates. */
+function flushDirectory(dir) {
+    let fd;
+    try {
+        fd = fs.openSync(dir, 'r');
+        fs.fsyncSync(fd);
+    } catch {
+        // The file itself has been flushed
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
 /** Records a group, or drops it when it is null. The file is never half written. */
 function writeJournal(name, group) {
     const journal = readJournal();
@@ -133,6 +146,7 @@ function writeJournal(name, group) {
         fs.closeSync(file);
     }
     fs.renameSync(`${JOURNAL}.tmp`, JOURNAL);
+    flushDirectory(CONFIG_DIR);
 }
 
 /** Whether an update still has to be finished or undone by recover(). */

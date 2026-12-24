@@ -91,9 +91,11 @@ const GLOBAL_SWITCHES = ['--all-resources', '--compatibility', '--dry-run', '--v
 // These stop no container, whatever they are given
 const HARMLESS = ['attach', 'build', 'config', 'cp', 'events', 'exec', 'images', 'logs', 'ls', 'port', 'ps', 'pull', 'push', 'start', 'stats', 'top', 'unpause', 'version', 'volumes'];
 // The word after any other option may be its value, and not a service
-const SWITCHES = ['--', '-d', '--detach', '--build', '--no-build', '--force-recreate', '--no-recreate', '--always-recreate-deps', '--no-deps',
-    '--no-start', '--quiet-pull', '--remove-orphans', '--wait', '--force', '--stop', '-V', '--renew-anon-volumes'];
-const isSwitch = (command, word) => SWITCHES.includes(word) || word.includes('=') || (command === 'rm' && /^-[fs]+$/.test(word));
+const SWITCHES = ['--', '--detach', '--build', '--no-build', '--force-recreate', '--no-recreate', '--always-recreate-deps', '--no-deps',
+    '--no-start', '--quiet-pull', '--quiet-build', '--quiet', '--remove-orphans', '--wait', '--force', '--stop', '--renew-anon-volumes',
+    '--no-color', '--no-log-prefix', '--timestamps', '--menu', '--watch', '--no-up', '--prune', '--dry-run', '--attach-dependencies',
+    '--abort-on-container-exit', '--abort-on-container-failure', '--rm', '--no-tty', '--interactive', '--service-ports', '--use-aliases'];
+const isSwitch = (command, word) => SWITCHES.includes(word) || word.includes('=') || /^-[dVwTiPq]+$/.test(word) || (command === 'rm' && /^-[fs]+$/.test(word));
 
 /** The parts of a compose command line, or null if it has an option not known here. */
 function parseCompose(args) {
@@ -132,7 +134,8 @@ async function composeReachesProject(inspect, { container, parameters }) {
     if (!own) return false;
     const parsed = parseCompose([...docker.split(parameters), container]);
     if (!parsed) return true;
-    if (HARMLESS.includes(parsed.command) || parsed.services.length) return false;
+    // `run` always names its service, and composeReaches() has looked at that
+    if (parsed.command === 'run' || HARMLESS.includes(parsed.command) || parsed.services.length) return false;
     const project = await projectOf(parsed);
     return !project || project === own;
 }
