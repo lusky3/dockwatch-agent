@@ -10,12 +10,13 @@ const { skipReason, isSelf } = require('../../utils/safety.js');
 const getDocker = require('../../utils/docker.js');
 
 const id = (char) => char.repeat(64);
-const container = (char, name, networkMode = 'bridge') => ({ Id: id(char), Name: `/${name}`, HostConfig: { NetworkMode: networkMode } });
+const container = (char, name, networkMode = 'bridge') => ({ Id: id(char), Name: `/${name}`, HostConfig: { NetworkMode: networkMode }, State: { Running: true } });
 
 /** A host that lists and inspects the given containers. */
 const host = (...containers) => (args) => {
     if (args[0] === 'ps') return { stdout: containers.map((c) => `${c.Id} ${c.Name.slice(1)}\n`).join('') };
     if (args[0] === 'inspect') return { stdout: lines(...containers) };
+    if (args[1] === 'inspect') return { stdout: lines(...containers.filter((c) => c.Name === `/${args[2]}`)) };
     return { stdout: `${args.at(-1)}\n` };
 };
 
@@ -158,7 +159,7 @@ describe('restartWithDependencies', () => {
     });
 
     /** The host, with `failing` commands refused and the named containers running. */
-    const failing = (refused, running = []) => (args) => {
+    const failing = (refused, running = ['vpn']) => (args) => {
         const command = `${args[1]} ${args.at(-1)}`;
         if (refused.includes(command)) return { code: 1, stderr: `cannot ${command}\n` };
         if (args[0] === 'container' && args[1] === 'inspect') return { stdout: lines({ Name: `/${args[2]}`, State: { Running: running.includes(args[2]) } }) };
@@ -188,8 +189,23 @@ describe('restartWithDependencies', () => {
     });
 
     // Stopped, they could not start again
+    it('leaves the dependents alone when the parent is in a crash loop', async () => {
+        const loop = { ...VPN[0], State: { Running: true, Restarting: true } };
+        t.docker(host(loop, ...VPN.slice(1)));
+        const results = await actions.restartWithDependencies('vpn');
+        expect(results.map((r) => r.ok)).toEqual([true, false, false]);
+        expect(results[1].error).toContain('vpn is not up');
+        expect(changes()).toEqual(['restart vpn']);
+    });
+
+    it('waits for the stop grace period of the container', async () => {
+        t.docker(host({ ...VPN[4], Config: { StopTimeout: 600 } }));
+        await actions.restartWithDependencies('plain');
+        expect(t.calls.find((c) => c.args[1] === 'restart').opts.timeout).toBe(630_000);
+    });
+
     it('leaves the dependents alone when the parent does not restart', async () => {
-        t.docker(failing(['restart vpn', 'start vpn']));
+        t.docker(failing(['restart vpn', 'start vpn'], []));
         const results = await actions.restartWithDependencies('vpn');
         expect(results.map((r) => [r.name, r.ok])).toEqual([['vpn', false], ['by-id', false], ['by-name', false]]);
         expect(results[1].error).toContain('vpn');

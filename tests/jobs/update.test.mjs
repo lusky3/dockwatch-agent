@@ -428,6 +428,51 @@ describe('a running container that could not be started again', () => {
         expect(host.changes()).toEqual([START]);
     });
 
+    const loop = (row) => { Object.assign(row, { looping: true }).State.Restarting = true; };
+
+    it('is not updated while its parent is in a crash loop', async () => {
+        dep();
+        loop(web());
+        await expectRefused('dep');
+    });
+
+    it('does not hold the update of a parent in a crash loop, which may end it', async () => {
+        loop(web());
+        dep();
+        expect((await replace('web')).status).toBe('updated');
+        expect(host.state()).toEqual({ web: true, dep: true });
+    });
+
+    it('is not stopped when the parent put back is in a crash loop', async () => {
+        loop(web());
+        dep();
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        await replace('web');
+        expect(host.state()).toEqual({ web: true, dep: true });
+        expect(host.changes()).not.toContainEqual(['container', 'stop', 'dep']);
+    });
+
+    // Right after its start, a crash loop looks up
+    it('is not stopped when the parent put back does not stay up', async () => {
+        const row = web();
+        dep();
+        update._setDelay(40);
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        host.after = (args) => { if (args[1] === 'start') setTimeout(() => { row.State.Restarting = true; }, 15); };
+        await replace('web');
+        expect(host.changes()).not.toContainEqual(['container', 'stop', 'dep']);
+        expect(host.state()).toEqual({ web: true, dep: true });
+    });
+
+    it('rejoins a parent it names by a short ID', async () => {
+        web();
+        dep({ network: `container:${'a'.repeat(12)}` });
+        host.onCreate = () => { throw new Error('invalid mount'); };
+        await replace('web');
+        expect(host.changes().slice(-2)).toEqual([['container', 'stop', 'dep'], ['container', 'start', 'dep']]);
+        expect(host.state()).toEqual({ web: true, dep: true });
+    });
+
     it('is not stopped while an update of a stopped parent is undone', async () => {
         dep();
         web({ running: false }).State.StartedAt = '2030-01-01T00:00:00Z';
@@ -557,6 +602,23 @@ describe('image defaults', () => {
         const config = await run({ Entrypoint: ['/mine'], Cmd: null });
         expect(config.Entrypoint).toEqual(['/mine']);
         expect(config.Cmd ?? null).toBeNull();
+    });
+
+    // Given the image's entrypoint alone, Docker leaves out the image's command
+    it('do not add a command to an entrypoint the user set to the same', async () => {
+        const config = await run({ Cmd: null });
+        expect(config.Entrypoint).toEqual(['/old']);
+        expect(config.Cmd ?? null).toBeNull();
+    });
+
+    it('do not take compose labels that the old image also has', async () => {
+        const compose = { 'com.docker.compose.project': 'p' };
+        oldConfig.Labels = { ...oldConfig.Labels, ...compose };
+        try {
+            expect((await run()).Labels).toEqual({ version: '2', ...compose });
+        } finally {
+            delete oldConfig.Labels['com.docker.compose.project'];
+        }
     });
 
     it('do not bring back an entrypoint the user cleared', async () => {

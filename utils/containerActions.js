@@ -25,8 +25,14 @@ function inOrder(name, fn) {
     return next;
 }
 
-/** The `docker` arguments and timeout that stop `name`, honouring its shutdown delay. */
-function stopCommand(name) {
+const MAX_GRACE_SECONDS = 3600;
+
+/**
+ * The `docker` arguments and timeout that stop `name`, honouring its shutdown delay.
+ * @param {object} [inspect]  its inspect data, to also wait out its own grace period:
+ *   given up on, a stop still goes on in the daemon
+ */
+function stopCommand(name, inspect) {
     const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM containers WHERE hash = ?').get(md5(name));
     const args = ['container', 'stop'];
     let timeoutMs = ACTION_TIMEOUT_MS;
@@ -34,6 +40,12 @@ function stopCommand(name) {
         const seconds = Number(row.shutdownDelaySeconds) >= 5 ? Math.min(Math.floor(row.shutdownDelaySeconds), 3600) : 120;
         args.push('-t', String(seconds));
         timeoutMs = Math.max(timeoutMs, (seconds + 30) * 1000);
+    }
+    if (inspect) {
+        const own = inspect.Config?.StopTimeout ?? 0;
+        // -1 is no limit
+        const grace = own < 0 ? MAX_GRACE_SECONDS : Math.min(own, MAX_GRACE_SECONDS);
+        timeoutMs = Math.max(timeoutMs, (grace + 30) * 1000);
     }
     return { args: [...args, name], timeoutMs };
 }
@@ -134,30 +146,37 @@ async function failureOf(command, name) {
 }
 
 // One command, so that the daemon finishes it even if the agent is killed
-function restartCommand(name) {
-    const { args, timeoutMs } = stopCommand(name);
+function restartCommand(name, inspect) {
+    const { args, timeoutMs } = stopCommand(name, inspect);
     return { args: ['container', 'restart', ...args.slice(2)], timeoutMs };
 }
 
 const START_RETRIES = 2;
 let retryDelayMs = 5_000;
 
-async function isRunning(name) {
+const pause = () => new Promise((resolve) => { setTimeout(resolve, retryDelayMs); });
+
+/** Running, and not between two starts of a crash loop. Docker lets nothing join its network then. */
+const isUp = (inspect) => Boolean(inspect?.State?.Running) && !inspect.State.Restarting;
+
+/** Inspect data, or null if there is none to be had. */
+async function look(name) {
     try {
         const [row] = JSON.parse(await runJson(['container', 'inspect', name], { strict: true }));
-        return row?.Name === `/${name}` && Boolean(row.State?.Running);
+        return row?.Name === `/${name}` ? row : null;
     } catch {
-        return false;
+        return null;
     }
 }
 
 /** Restarts one container; returns why it failed, or null. A failed start is tried again. */
 async function restart(name) {
-    let error = await failureOf(restartCommand, name);
+    const inspect = await look(name);
+    let error = await failureOf((target) => restartCommand(target, inspect), name);
     // Still running: it was not stopped, so there is nothing to start
-    if (!error || await isRunning(name)) return error;
+    if (!error || (await look(name))?.State?.Running) return error;
     for (let retry = 0; error && retry < START_RETRIES; retry += 1) {
-        await new Promise((resolve) => { setTimeout(resolve, retryDelayMs); });
+        await pause();
         error = await failureOf(startCommand, name);
     }
     return error;
@@ -165,7 +184,8 @@ async function restart(name) {
 
 /**
  * Restarts a container, then those using its network, carrying on past failures.
- * They stay as they are if the container itself fails: without it none could start.
+ * They stay as they are if the container itself fails or does not stay up: stopped,
+ * they could not join it again.
  * Queues each, so do not call it from inOrder().
  * @returns {Promise<{name: string, ok: boolean, error: string|null}[]>}
  */
@@ -174,11 +194,20 @@ async function restartWithDependencies(name) {
     const dependencies = await refreshDependencies();
     const results = [];
     try {
-        for (const target of [name, ...(dependencies[name]?.containers || [])]) {
-            const error = results[0]?.error
-                ? `not restarted, because ${name} was not`
-                : await inOrder(target, () => restart(target));
-            results.push({ name: target, ok: !error, error });
+        const error = await inOrder(name, () => restart(name));
+        results.push({ name, ok: !error, error });
+        const dependents = dependencies[name]?.containers || [];
+        if (!dependents.length) return results;
+
+        let reason = error && `not restarted, because ${name} was not`;
+        if (!reason) {
+            // A crash loop looks up right after a start
+            await pause();
+            if (!isUp(await look(name))) reason = `not restarted, because ${name} is not up`;
+        }
+        for (const target of dependents) {
+            const failure = reason || await inOrder(target, () => restart(target));
+            results.push({ name: target, ok: !failure, error: failure });
         }
     } finally {
         clearCache();
@@ -190,6 +219,6 @@ async function restartWithDependencies(name) {
 const _setRetryDelay = (ms) => { retryDelayMs = ms; };
 
 module.exports = {
-    findParent, _setRetryDelay,
+    findParent, isUp, _setRetryDelay,
     ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
 };

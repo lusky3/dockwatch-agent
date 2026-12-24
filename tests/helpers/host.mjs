@@ -20,7 +20,7 @@ export function fakeHost(t) {
         images: {},
         tags: {},
         remote: {},
-        /** Names whose new containers start but do not stay up. */
+        /** Names whose new containers start but do not stay up. An added one does so with `looping` set. */
         crashing: new Set(),
         down: false,
         /** fail(args) returns stderr for a command that is to fail, before it does anything. */
@@ -84,8 +84,9 @@ export function fakeHost(t) {
             for (const mode of ['NetworkMode', 'PidMode', 'IpcMode']) {
                 const parent = refOf(c.HostConfig[mode]);
                 if (parent && !host.find(parent)?.State.Running) return refused(`cannot join ${mode} of a non running container: ${parent}`);
+                if (parent && host.find(parent).State.Restarting) return refused(`Container ${parent} is restarting, wait until the container is running`);
             }
-            c.State = { Running: true, Restarting: Boolean(c.isNew) && host.crashing.has(nameOf(c)), StartedAt: tick() };
+            c.State = { Running: true, Restarting: Boolean(c.looping) || (Boolean(c.isNew) && host.crashing.has(nameOf(c))), StartedAt: tick() };
         },
         restart(c) {
             c.State.Running = false;

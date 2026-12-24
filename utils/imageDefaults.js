@@ -16,7 +16,9 @@ function withoutImageDefaults(inspect, image) {
     const { Config: config } = copy;
     const defaults = image.Config ?? {};
 
-    if (same(config.Entrypoint, defaults.Entrypoint)) {
+    // Without an entrypoint in the request, Docker adds the image's command to an empty one
+    const commandLeftOut = isEmpty(config.Cmd) && !isEmpty(defaults.Cmd);
+    if (same(config.Entrypoint, defaults.Entrypoint) && !commandLeftOut) {
         delete config.Entrypoint;
         if (same(config.Cmd, defaults.Cmd)) delete config.Cmd;
     } else if (isEmpty(config.Entrypoint)) {
@@ -27,7 +29,8 @@ function withoutImageDefaults(inspect, image) {
         if (same(config[key], defaults[key])) delete config[key];
     }
     config.Env = (config.Env ?? []).filter((entry) => !defaults.Env?.includes(entry));
-    config.Labels = ownEntries(config.Labels, defaults.Labels);
+    // Compose finds its containers by these
+    config.Labels = ownEntries(config.Labels, defaults.Labels, (key) => key.startsWith('com.docker.compose.'));
     config.Volumes = ownEntries(config.Volumes, defaults.Volumes);
     // Docker publishes only exposed ports, and the new image may not expose this one
     config.ExposedPorts = ownEntries(config.ExposedPorts, defaults.ExposedPorts, (port) => Boolean(copy.HostConfig?.PortBindings?.[port]));

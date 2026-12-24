@@ -11,7 +11,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent,
+    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp,
 } = require('../utils/containerActions');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR } = require('../utils/fileStore');
@@ -48,15 +48,9 @@ const start = (name) => {
 };
 const rename = (from, to) => change(['container', 'rename', from, to]);
 
-const MAX_GRACE_SECONDS = 3600;
-
-/** Waits out the container's own grace period: given up on, a stop still goes on in the daemon. */
 function stop(name, row) {
-    const { args, timeoutMs } = stopCommand(name);
-    const own = row.Config?.StopTimeout ?? 0;
-    // -1 is no limit
-    const grace = own < 0 ? MAX_GRACE_SECONDS : Math.min(own, MAX_GRACE_SECONDS);
-    return change(args, Math.max(timeoutMs, (grace + 30) * 1000));
+    const { args, timeoutMs } = stopCommand(name, row);
+    return change(args, timeoutMs);
 }
 
 /** Inspect data, or null if there is no such thing. Rejects if Docker cannot say. */
@@ -83,8 +77,6 @@ async function needImage(id, name) {
     if (!image) throw new Error(`the image ${name} runs cannot be inspected`);
     return image;
 }
-
-const isUp = (row) => Boolean(row?.State?.Running) && !row.State.Restarting;
 
 /** Whether the container is still up after a moment. */
 async function staysUp(id) {
@@ -195,15 +187,17 @@ const SHARED_MODES = ['NetworkMode', 'PidMode', 'IpcMode'];
 
 /** Why stopping or replacing these containers would leave one that cannot start again, or null. */
 function sharingBlocker(rows, all) {
+    const ids = new Set(rows.map((row) => row.Id));
+    // A crash loop in the group may be what the update ends
+    const canJoin = (other) => (ids.has(other?.Id) ? other.State?.Running : isUp(other));
     for (const row of rows.filter((member) => member.State?.Running)) {
         const stuck = SHARED_MODES.some((key) => {
             const other = sharedWith(row.HostConfig?.[key], all);
-            return other !== undefined && !other?.State?.Running;
+            return other !== undefined && !canJoin(other);
         });
-        if (stuck) return `${row.Name.slice(1)} could not be started again: the container it is attached to is stopped or gone`;
+        if (stuck) return `${row.Name.slice(1)} could not be started again: the container it is attached to is not up`;
     }
     // They hold on to the ID, and nothing here recreates them
-    const ids = new Set(rows.map((row) => row.Id));
     const sharer = all.find((row) => [row.HostConfig?.PidMode, row.HostConfig?.IpcMode].some((mode) => ids.has(sharedWith(mode, all)?.Id)));
     return sharer ? `${sharer.Name.slice(1)} shares its process or IPC namespace` : null;
 }
@@ -274,14 +268,14 @@ async function startAgain(name, log) {
     }
 }
 
-/** Whether a running container's network parent runs, but was started after it: the network is lost until a restart. */
+/** Whether a running container's network parent is up, but was started after it: the network is lost until a restart. */
 async function hasLostNetwork(row) {
-    const [, ref] = /^container:(.+)/.exec(row.HostConfig?.NetworkMode ?? '') || [];
-    if (!ref) return false;
-    const parent = await findById(ref);
-    // Docker matches the start of any ID, and nothing can join a stopped container
-    if (!parent?.State?.Running || !(parent.Id === ref || parent.Name === `/${ref}`)) return false;
-    return Date.parse(row.State.StartedAt) < Date.parse(parent.State.StartedAt);
+    const mode = row.HostConfig?.NetworkMode;
+    if (!String(mode).startsWith('container:')) return false;
+    const parent = sharedWith(mode, await listAll());
+    if (!isUp(parent) || !(Date.parse(row.State.StartedAt) < Date.parse(parent.State.StartedAt))) return false;
+    // Stopped, it could not join a parent in a crash loop, which looks up right after a start
+    return staysUp(parent.Id);
 }
 
 /**
