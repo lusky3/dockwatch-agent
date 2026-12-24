@@ -6,6 +6,7 @@ const require = createRequire(import.meta.url);
 const t = loadApp();
 const update = require('../../jobs/update.js');
 const { run } = require('../../jobs/prune.js');
+const lock = require('../../utils/pruneLock.js');
 const { JOBS, SCHEDULES } = require('../../utils/schedule.js');
 
 const log = vi.fn();
@@ -106,6 +107,100 @@ it('rejects without pruning when Docker cannot be read', async () => {
     docker({ fail: () => 'Cannot connect to the Docker daemon' });
     await expect(job()).rejects.toThrow('Cannot connect');
     expect(prunes()).toEqual([]);
+});
+
+it('keeps the image notification and prunes networks when docker version fails', async () => {
+    docker({ fail: (a) => (a[0] === 'version' ? 'no answer' : null) });
+    const { notifications } = await job();
+    expect(notifications[0].payload).toMatchObject({ image: 1, volume: 0, network: 1 });
+    expect(prunes()).toEqual([['image', 'prune', '-af'], ['network', 'prune', '-f']]);
+    expect(logged()).toContain('volume prune failed: no answer');
+});
+
+it('says that the image prune removes more than it counts', async () => {
+    docker();
+    await job({ autoPruneImages: '1' });
+    expect(logged()).toContain('every image no container uses is removed, not only the 1 dangling');
+});
+
+describe('mutual exclusion with updates', () => {
+    /** A fake host with a container that has an update, which can also be pruned. */
+    function updatable() {
+        const original = t.docker;
+        let inner;
+        t.docker = (fn) => { inner = fn; };
+        host = fakeHost(t);
+        t.docker = original;
+        host.add('web', { id: id('1'), image: 'web:1', imageId: sha('1') });
+        host.image(sha('1'));
+        host.image(sha('2'));
+        host.tags['web:1'] = sha('1');
+        host.remote['web:1'] = sha('2');
+        update._setDelay(1);
+        const state = { onPrune: () => {} };
+        t.docker((args) => {
+            if (args[1] === 'prune') { state.onPrune(args[0]); return {}; }
+            if (args[0] === 'version') return { stdout: '1.45' };
+            if (args[0] === 'images') return { stdout: lines(IMAGE) };
+            if (args[0] === 'volume') return { stdout: lines({ Name: id('c') }) };
+            if (args[0] === 'network') return { stdout: args[1] === 'ls' ? lines({ ID: 'n1', Name: 'lonely' }) : lines({ Containers: {} }) };
+            return inner(args);
+        });
+        return state;
+    }
+    const changes = () => host.changes().filter((a) => a[1] !== 'prune').length;
+
+    it('holds back an update that begins while a prune runs, and then skips the rest', async () => {
+        const state = updatable();
+        let updating;
+        state.onPrune = () => { updating = update.replaceContainer('web', { log: () => {} }); };
+        const seen = [];
+        // Only an update looks at a single container
+        const looked = () => t.args().filter((a) => a[0] === 'container' && a[1] === 'inspect').length;
+        log.mockImplementation((message) => { if (message.startsWith('image prune:')) seen.push(looked()); });
+        await job();
+        log.mockReset();
+        // The update had not begun when the prune was done
+        expect(seen).toEqual([0]);
+        expect(await updating).toMatchObject({ status: 'updated' });
+        expect(prunes()).toEqual([['image', 'prune', '-af']]);
+    });
+
+    it.each(['pull', 'rename'])('prunes nothing when begun mid-update, at the %s', async (step) => {
+        updatable();
+        let pruned;
+        host.after = (a) => { if (!pruned && a[1] === step) pruned = job(); };
+        expect(await update.replaceContainer('web', { log: () => {} })).toMatchObject({ status: 'updated' });
+        expect(await pruned).toEqual({ notifications: [] });
+        expect(prunes()).toEqual([]);
+    });
+
+    const hold = () => {
+        let release;
+        const held = lock.whilePruning(() => new Promise((resolve) => { release = resolve; }));
+        return async () => { release(); await held; };
+    };
+    const settle = () => new Promise((resolve) => { setTimeout(resolve, 20); });
+
+    it('holds back recovery until the prune is done', async () => {
+        updatable();
+        host.add('db-dwa-old', { id: id('3'), running: false });
+        const release = hold();
+        const recovering = update.recover(() => {});
+        await settle();
+        expect(changes()).toBe(0);
+        await release();
+        await recovering;
+        expect(host.state()).toHaveProperty('db', false);
+    });
+
+    it('is not held by a recovery with nothing to recover', async () => {
+        updatable();
+        const seen = [];
+        host.after = () => seen.push(update.updating());
+        await update.recover(() => {});
+        expect(seen).toEqual([false]);
+    });
 });
 
 describe('during an update', () => {

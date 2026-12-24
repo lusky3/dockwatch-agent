@@ -7,12 +7,10 @@ const { runStrict, runJson } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
 const registry = require('../utils/registry');
 const { updateHold } = require('../utils/safety');
-const { isDue } = require('../utils/schedule');
+const { isDue, minuteTracker } = require('../utils/schedule');
 const { getContainerRow, getContainerRows } = require('../utils/settings');
 const { SUFFIX, replaceContainer, recover, stopBlocker, updateBlocker, unfinished, reasonOf } = require('./update');
 
-const MINUTE_MS = 60_000;
-const MAX_MISSED_MINUTES = 60;
 // The `updates` setting. 3 only records what was found.
 const UPDATE = 1;
 const NOTIFY = 2;
@@ -22,17 +20,8 @@ const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
 // --- Schedules ---
 
-let lastRun = null;
+const minutesToCheck = minuteTracker();
 const reported = new Set();
-
-/** The minutes since the last run, this one included, so that a long update does not swallow a schedule. */
-function minutesToCheck(now) {
-    const current = Math.floor(now.getTime() / MINUTE_MS);
-    // The first run, or the clock was set back
-    const from = lastRun === null || lastRun >= current ? current : Math.max(lastRun + 1, current - MAX_MISSED_MINUTES + 1);
-    lastRun = current;
-    return Array.from({ length: current - from + 1 }, (_, i) => new Date((from + i) * MINUTE_MS));
-}
 
 /** Whether the expression matched one of the minutes. An invalid one never does, and is logged once. */
 function wasDue(expression, minutes, what, log) {

@@ -5,6 +5,7 @@ const { truthy } = require('../middleware/params');
 const { orphanImages, orphanVolumes, orphanNetworks } = require('../utils/containerActions');
 const { runStrict } = require('../utils/dockerCli');
 const { clearCache } = require('../utils/processList');
+const { whilePruning } = require('../utils/pruneLock');
 const update = require('./update');
 
 const PRUNE_TIMEOUT_MS = 15 * 60_000;
@@ -19,6 +20,15 @@ function blocker() {
     if (update.updating()) return 'an update is in progress';
     return update.unfinished() ? 'an earlier update is unfinished' : null;
 }
+
+/**
+ * Runs a command that removes, with updates held back meanwhile, or calls
+ * `refuse` with why it must not run now.
+ */
+const unlessUpdating = (command, refuse) => whilePruning(() => {
+    const reason = blocker();
+    return reason ? refuse(reason) : command();
+});
 
 /** From API 1.42 `volume prune` leaves named volumes; before it, they go too. */
 async function keepsNamedVolumes(log) {
@@ -35,20 +45,24 @@ const TYPES = [
     { type: 'network', key: 'autoPruneNetworks', list: orphanNetworks, flags: '-f', idOf: (network) => network.Name },
 ];
 
-/** Prunes one type. Resolves whether it did. */
+/** Prunes one type. Resolves whether it did. Never rejects, so that the others go on. */
 async function prune({ type, flags, idOf, allowed }, items, log) {
-    if (allowed && !await allowed(log)) return false;
-    // Again for each: an update can start while another type is pruned
-    const reason = blocker();
-    if (reason) {
-        log(`${type}s not pruned: ${reason}`);
-        return false;
-    }
-    log(`pruning ${type}s, ${items.length} unused: ${items.map(idOf).join(' ')}`);
+    const ids = items.map(idOf).join(' ');
+    const what = type === 'image'
+        ? `every image no container uses is removed, not only the ${items.length} dangling: ${ids}`
+        : `${items.length} unused: ${ids}`;
     try {
-        const output = await runStrict([type, 'prune', flags], { timeoutMs: PRUNE_TIMEOUT_MS });
-        log(`${type} prune: ${output.trim()}`);
-        return true;
+        if (allowed && !await allowed(log)) return false;
+        // Asked again for each: an update can start between two
+        return await unlessUpdating(async () => {
+            log(`pruning ${type}s, ${what}`);
+            const output = await runStrict([type, 'prune', flags], { timeoutMs: PRUNE_TIMEOUT_MS });
+            log(`${type} prune: ${output.trim()}`);
+            return true;
+        }, (reason) => {
+            log(`${type}s not pruned: ${reason}`);
+            return false;
+        });
     } catch (error) {
         log(`${type} prune failed: ${update.reasonOf(error)}`);
         return false;
@@ -83,4 +97,4 @@ async function run({ settings, log }) {
     return { notifications: [{ trigger: 'prune', payload: { event: 'prune', ...counts, imageList } }] };
 }
 
-module.exports = { run };
+module.exports = { run, unlessUpdating };

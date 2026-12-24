@@ -22,6 +22,24 @@ function isDue(expression, now) {
     return new Cron(pattern, { mode: '5-part' }).match(minute);
 }
 
+const MAX_MISSED_MINUTES = 60;
+
+/**
+ * For a job whose entries have their own schedules. Each call gives the minutes
+ * since the last one, `now` included, so that a long run does not swallow a
+ * schedule.
+ */
+function minuteTracker() {
+    let last = null;
+    return (now) => {
+        const current = Math.floor(now.getTime() / MINUTE_MS);
+        // The first run, or the clock was set back
+        const from = last === null || last >= current ? current : Math.max(last + 1, current - MAX_MISSED_MINUTES + 1);
+        last = current;
+        return Array.from({ length: current - from + 1 }, (_, i) => new Date((from + i) * MINUTE_MS));
+    };
+}
+
 /** A whole number setting of at least `min`, else the default. */
 function whole(value, min, fallback) {
     const number = value === '' ? Number.NaN : Number(value);
@@ -161,4 +179,4 @@ function start() {
     return () => clearTimeout(timer);
 }
 
-module.exports = { isDue, whole, tick, runJob, start, logger, JOBS, SCHEDULES };
+module.exports = { isDue, minuteTracker, whole, tick, runJob, start, logger, JOBS, SCHEDULES };

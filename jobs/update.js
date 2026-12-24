@@ -17,6 +17,7 @@ const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
 const withoutImageDefaults = require('../utils/imageDefaults');
+const { updating, whileUpdating } = require('../utils/pruneLock');
 const { protectedReason, updateHold } = require('../utils/safety');
 const { getSettings, getContainerRow } = require('../utils/settings');
 
@@ -137,9 +138,6 @@ const active = new Set();
 /** The names being replaced now, which come and go in Docker's list. */
 const replacing = () => new Set(active);
 
-let updates = 0;
-/** Whether replaceContainer() is running. It pulls before any name is in replacing(). */
-const updating = () => updates > 0;
 
 /** Runs fn with the names marked as being replaced. */
 async function whileReplacing(names, fn) {
@@ -479,13 +477,11 @@ async function replace(name, log) {
  * @returns {Promise<{status: 'updated'|'unchanged'|'failed', reason?: string, preVersion?: string, postVersion?: string}>}
  */
 async function replaceContainer(name, { log = console.log } = {}) {
-    updates += 1;
     try {
-        return await inOrder(assertRef(name), () => replace(name, log));
+        // From before the pull, which is before any name is in replacing()
+        return await whileUpdating(() => inOrder(assertRef(name), () => replace(name, log)));
     } catch (error) {
         return { status: 'failed', reason: reasonOf(error) };
-    } finally {
-        updates -= 1;
     }
 }
 
@@ -545,11 +541,11 @@ async function recover(log = console.log) {
     };
     for (const [parent, { containers }] of Object.entries(readJournal())) {
         const names = [...new Set(containers.map((entry) => entry.name))];
-        await attempt(parent, () => inOrderAll(names, () => whileReplacing(names, () => recoverGroup(parent, log))));
+        await attempt(parent, () => whileUpdating(() => inOrderAll(names, () => whileReplacing(names, () => recoverGroup(parent, log)))));
     }
     await attempt('containers set aside', async () => {
         for (const name of await setAsideNames()) {
-            await attempt(name, () => inOrder(name, () => whileReplacing([name], () => recoverUnrecorded(name, log))));
+            await attempt(name, () => whileUpdating(() => inOrder(name, () => whileReplacing([name], () => recoverUnrecorded(name, log)))));
         }
     });
 }

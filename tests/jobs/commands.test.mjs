@@ -3,7 +3,8 @@ import { loadApp, lines } from '../helpers/app.mjs';
 
 const require = createRequire(import.meta.url);
 const t = loadApp();
-const { run } = require('../../jobs/commands.js');
+const { run, _reset } = require('../../jobs/commands.js');
+const update = require('../../jobs/update.js');
 const { JOBS, SCHEDULES, runJob } = require('../../utils/schedule.js');
 
 const NOW = new Date(2026, 0, 15, 3, 0, 0);
@@ -20,7 +21,12 @@ const setting = (key, value) => t.post('/api/database/setting', { setting: key, 
 beforeEach(() => {
     t.reset();
     log.mockClear();
+    _reset();
+    vi.restoreAllMocks();
 });
+
+const at = (hour, minute) => new Date(2026, 0, 15, hour, minute, 0);
+const runAt = (now) => run({ now, settings: {}, log });
 
 it('is registered with the scheduler', () => {
     expect(JOBS.find((j) => j.name === 'commands')).toMatchObject({ ...SCHEDULES.commands, run });
@@ -81,25 +87,114 @@ it('keeps the checks of the handler', async () => {
     expect(logged()).toContain('400: Missing params parameter');
 });
 
-it.each(['down -v', 'down --volumes', 'down "--volumes"', 'rm -fsv', 'down --volumes=true'])(
-    'refuses a compose command that can remove volumes: %s',
-    async (parameters) => {
-        await job({ a: command({ command: 'docker/compose/command', parameters }) });
-        expect(t.args()).toEqual([]);
-        expect(logged()).toContain('can remove volumes');
-    },
-);
+it.each([
+    'down -v', 'down --volumes', 'down "--volumes"', 'down --volumes=true', 'rm -fsv',
+    'up -y', 'create -y', 'up --yes', 'up --y', 'up --yes=true', 'up --y=1', 'up -dy', 'up -y=true', 'up "-y"', "up --ye''s",
+])('refuses a compose command that can remove volumes: %s', async (parameters) => {
+    await job({ a: command({ command: 'docker/compose/command', parameters }) });
+    expect(t.args()).toEqual([]);
+    expect(logged()).toContain('can remove volumes');
+});
 
-it('keeps the API key out of the log', async () => {
-    process.env.DOCKWATCH_API_KEY = 'very-secret-key';
-    try {
-        t.docker(() => ({ stdout: lines({ Env: ['DOCKWATCH_API_KEY=very-secret-key'] }) }));
+it.each(['up -d', 'down', 'pull', 'up -d --force-recreate'])('runs a compose command that cannot: %s', async (parameters) => {
+    await job({ a: command({ command: 'docker/compose/command', parameters }) });
+    expect(t.args()).toHaveLength(1);
+});
+
+describe('the log', () => {
+    const SECRET = 'PASSWORD=hunter2';
+
+    it('holds the outcome and size of a result, not the result', async () => {
+        t.docker(() => ({ stdout: lines({ Env: [SECRET] }) }));
         await job({ a: command({ command: 'docker/container/inspect' }) });
-        expect(logged()).toContain('DOCKWATCH_API_KEY=***');
-        expect(logged()).not.toContain('very-secret-key');
-    } finally {
-        delete process.env.DOCKWATCH_API_KEY;
-    }
+        expect(logged()).toMatch(/docker\/container\/inspect web: ok, \d+ characters \(output withheld\)/);
+        expect(logged()).not.toContain('hunter2');
+    });
+
+    it('does not hold the parameters', async () => {
+        await job({ a: command({ command: 'docker/container/shell', parameters: `echo ${SECRET}` }) });
+        await job({ b: command({ command: 'docker/compose/command', parameters: `down -v ${SECRET}` }) });
+        expect(logged()).toContain('docker/container/shell web');
+        expect(logged()).not.toContain('hunter2');
+    });
+
+    it('holds the error of a handler that refused', async () => {
+        await job({ a: command({ container: '--all' }) });
+        expect(logged()).toContain('docker/container/stop --all: 400: Invalid name, image or id');
+    });
+});
+
+describe('a network command that removes', () => {
+    const network = (parameters) => job({ a: command({ command: 'docker/networks', parameters }) });
+
+    it.each(['prune -f', 'rm lonely', 'remove lonely', '"prune" -f', "r''m lonely"])('is not run during an update: %s', async (parameters) => {
+        vi.spyOn(update, 'replacing').mockReturnValue(new Set(['web']));
+        await network(parameters);
+        expect(t.args()).toEqual([]);
+        expect(logged()).toContain('not run: web is being updated');
+    });
+
+    it.each([['is pulling', 'updating'], ['was left unfinished', 'unfinished']])('is not run while an update %s', async (_, state) => {
+        vi.spyOn(update, state).mockReturnValue(true);
+        await network('prune -f');
+        expect(t.args()).toEqual([]);
+    });
+
+    it('is run otherwise, holding updates back meanwhile', async () => {
+        let started;
+        t.docker((args) => {
+            if (args[0] === 'network') started = update.replaceContainer('web', { log: () => {} });
+            return {};
+        });
+        const seen = [];
+        log.mockImplementation((message) => { if (message.includes('ok,')) seen.push(t.args().length); });
+        await network('prune -f');
+        await started;
+        log.mockReset();
+        // Only the prune had run when it was done
+        expect(seen).toEqual([1]);
+        expect(t.args().length).toBeGreaterThan(1);
+    });
+
+    it('leaves listing alone', async () => {
+        vi.spyOn(update, 'updating').mockReturnValue(true);
+        await network('ls');
+        expect(t.args()).toEqual([['network', 'ls']]);
+    });
+});
+
+describe('schedules', () => {
+    const stops = () => t.args().filter((a) => a[1] === 'stop').length;
+    beforeEach(() => t.fileStore.writeJsonFile('commands', { a: command({ cron: '1 3 * * *' }) }));
+
+    it('runs what fell due while the last run was busy, once', async () => {
+        await runAt(at(3, 0));
+        await runAt(at(3, 5));
+        await runAt(at(3, 6));
+        expect(stops()).toBe(1);
+    });
+
+    it('does not repeat a command already run this minute', async () => {
+        await runAt(at(3, 1));
+        await runAt(at(3, 1));
+        expect(stops()).toBe(1);
+    });
+
+    it('runs it again the next time it is due, also after the clock is set back', async () => {
+        await runAt(at(3, 1));
+        await runAt(new Date(2026, 0, 16, 3, 1));
+        await runAt(at(3, 1));
+        expect(stops()).toBe(3);
+    });
+});
+
+it('runs the commands when the migrated names cannot be saved', async () => {
+    t.fileStore.writeJsonFile('commands', { a: command({ command: 'docker-stopContainer' }) });
+    const fs = require('node:fs');
+    vi.spyOn(fs, 'writeFileSync').mockImplementation(() => { throw new Error('disk is full'); });
+    await runAt(NOW);
+    expect(t.args()).toEqual([['container', 'stop', 'web']]);
+    expect(logged()).toContain('new command names not saved: disk is full');
 });
 
 describe('server/task/run', () => {
