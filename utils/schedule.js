@@ -1,0 +1,134 @@
+// Runs the node's scheduled jobs: one tick a minute, in the process's TZ.
+const { Cron } = require('croner');
+const { getSettings } = require('./settings');
+const { appendLog } = require('./logger');
+
+const MINUTE_MS = 60_000;
+
+/** Whether a 5-field cron expression matches the minute of `now`. Throws if invalid. */
+function isDue(expression, now) {
+    // croner would also take a date, a nickname or a seconds field
+    if (String(expression).trim().split(/\s+/).length !== 5) {
+        throw new Error(`Invalid cron expression: ${expression}`);
+    }
+    // Five fields only match at second 0
+    const minute = new Date(now);
+    minute.setSeconds(0, 0);
+    return new Cron(expression, { mode: '5-part' }).match(minute);
+}
+
+/** A whole number setting of at least `min`, else the default. */
+function whole(value, min, fallback) {
+    const number = value === '' ? Number.NaN : Number(value);
+    return Number.isInteger(number) && number >= min ? number : fallback;
+}
+
+const always = () => true;
+const everyMinutes = (n) => (now) => now.getMinutes() % n === 0;
+const clock = (now) => [now.getHours(), now.getMinutes()].map((part) => String(part).padStart(2, '0')).join(':');
+
+/** When each job runs, and the setting that turns it off. */
+const SCHEDULES = {
+    state: {
+        due: (now, settings) => now.getMinutes() % whole(settings.stateCronTime, 1, 5) === 0,
+        disabledKey: 'taskStateDisabled',
+    },
+    stats: { due: always, disabledKey: 'taskStatsDisabled' },
+    commands: { due: always, disabledKey: 'taskCommandsDisabled' },
+    // Each container's own expression decides
+    pulls: { due: always, disabledKey: 'taskPullsDisabled' },
+    health: { due: everyMinutes(15), disabledKey: 'taskHealthDisabled' },
+    housekeeper: { due: everyMinutes(10), disabledKey: 'taskHousekeepingDisabled' },
+    prune: {
+        due: (now, settings) => now.getMinutes() === 0 && now.getHours() === whole(settings.autoPruneHour, 0, 12),
+        disabledKey: 'taskPruneDisabled',
+    },
+    backup: { due: (now, settings) => clock(now) === (settings.backupTime || '03:00'), disabledKey: null },
+};
+
+/** {name, due, disabledKey, run}. A job's run(ctx) may resolve {notifications}. */
+const JOBS = [];
+const running = new Set();
+
+function logger(name) {
+    return (message) => {
+        console.log(`[cron-${name}] ${message}`);
+        try {
+            appendLog(`cron-${name}`, message);
+        } catch (error) {
+            console.error(`Cannot write the cron-${name} log: ${error.message}`);
+        }
+    };
+}
+
+const context = (name, { now = new Date(), settings = getSettings(), log = logger(name) } = {}) => ({ now, settings, log });
+
+const isDisabled = (job, settings) => Boolean(job.disabledKey) && !['', '0'].includes(settings[job.disabledKey] ?? '');
+
+/** Why the job cannot start now, if it cannot. */
+function blocked(job, settings) {
+    if (isDisabled(job, settings)) return 'disabled';
+    return running.has(job.name) ? 'running' : null;
+}
+
+/** Never rejects. */
+async function execute(job, ctx) {
+    running.add(job.name);
+    try {
+        await job.run(ctx);
+        return 'ran';
+    } catch (error) {
+        ctx.log(`failed: ${error.message}`);
+        return 'failed';
+    } finally {
+        running.delete(job.name);
+    }
+}
+
+/** Runs a job now, whatever its schedule says. */
+async function runJob(name, ctx) {
+    const job = JOBS.find((candidate) => candidate.name === name);
+    if (!job) throw new Error(`Unknown job: ${name}`);
+    const full = context(name, ctx);
+    return blocked(job, full.settings) || execute(job, full);
+}
+
+/** Starts the jobs due at `now` without waiting for them, and returns their names. */
+async function tick(now, jobs = JOBS) {
+    const settings = getSettings();
+    const started = [];
+    for (const job of jobs) {
+        const ctx = context(job.name, { now, settings });
+        try {
+            if (!job.due(now, settings) || blocked(job, settings)) continue;
+        } catch (error) {
+            ctx.log(`not scheduled: ${error.message}`);
+            continue;
+        }
+        started.push(job.name);
+        execute(job, ctx);
+    }
+    return started;
+}
+
+/** Ticks on every minute boundary. Missed minutes are not replayed. Returns stop. */
+function start() {
+    let timer;
+    // The first minute boundary after `from`
+    const arm = (from) => {
+        const target = (Math.floor(from / MINUTE_MS) + 1) * MINUTE_MS;
+        timer = setTimeout(() => {
+            const early = target - Date.now();
+            // The clock was set back: wait for the new next minute
+            if (early > 1000) return arm(Date.now());
+            // A timer a shade early still counts as its own minute
+            const now = new Date(Math.max(target, Date.now()));
+            tick(now).catch((error) => console.error(`Scheduler tick failed: ${error.message}`));
+            arm(now.getTime());
+        }, target - Date.now());
+    };
+    arm(Date.now());
+    return () => clearTimeout(timer);
+}
+
+module.exports = { isDue, tick, runJob, start, JOBS, SCHEDULES };

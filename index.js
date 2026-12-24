@@ -9,6 +9,7 @@ const dispatch = require('./middleware/dispatch');
 const params = require('./middleware/params');
 const redactUrl = require('./utils/redactUrl');
 const getDb = require('./utils/database');
+const schedule = require('./utils/schedule');
 
 const app = express();
 const PORT = process.env.PORT || 9999;
@@ -131,6 +132,7 @@ if (require.main === module) {
     if (!process.env.DOCKWATCH_API_KEY || process.env.DOCKWATCH_API_KEY === 'dockwatch') {
         console.warn('WARNING: DOCKWATCH_API_KEY is the public default. Set your own key.');
     }
+    schedule.start();
 }
 
 app.listen(PORT, () => {

@@ -8,7 +8,7 @@ LABEL org.opencontainers.image.title="Dockwatch Agent" \
       org.opencontainers.image.url="https://github.com/lusky3/dockwatch-agent" \
       org.opencontainers.image.documentation="https://github.com/lusky3/dockwatch-agent/blob/main/README.md"
 
-RUN apk add --no-cache python3 make g++ docker-cli docker-cli-compose
+RUN apk add --no-cache python3 make g++ docker-cli docker-cli-compose tzdata
 
 WORKDIR /app
 
