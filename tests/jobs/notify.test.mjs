@@ -330,6 +330,15 @@ describe('message text', () => {
             .toBe(table('Container state change', 'Container', '| Added | n |', '| Changed | a [x → y], b [y → x] |'));
     });
 
+    it('puts a server name of several lines on one', () => {
+        const server = { name: `node\n${'x'.repeat(4100)}` };
+        const message = buildTelegramMessage({ event: 'health', container: 'web', server: { name: ' my\r\nnode\n' } });
+        expect(message).toContain('Server: _my node_\n');
+        expect(buildTelegramMessage({ event: 'updates', available: [{ container: 'web' }], server })).not.toMatch(/_/);
+        expect(buildTelegramMessage({ event: 'health', container: 'web', server: { name: '\n' } })).not.toContain('Server');
+        expect(buildMattermostMessage({ event: 'health', container: 'web', server: { name: 'my\nnode' } })).toContain('Server: _my node_\n');
+    });
+
     it('leaves the server line off Telegram without a name, as an empty italic is rejected', () => {
         expect(buildTelegramMessage({ event: 'health', container: 'web' })).toBe(lines('Dockwatch: Health', '', '*web* → Unhealthy', '', ''));
     });

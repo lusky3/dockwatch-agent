@@ -22,7 +22,7 @@ function runtime(milliseconds) {
 }
 
 const automaticExists = (dateDir) => fs.existsSync(dateDir)
-    && fs.readdirSync(dateDir).some((name) => /^\d{6}_automatic$/.test(name));
+    && fs.readdirSync(dateDir).some((name) => /^\d{6}_automatic(-\d+)?$/.test(name));
 
 function ownerOnlyDir(dir) {
     fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
@@ -46,6 +46,13 @@ async function copyInto(dir) {
     return size;
 }
 
+/** `name`, numbered if there is one from the same second. */
+function freeName(dateDir, name) {
+    let free = name;
+    for (let n = 2; fs.existsSync(path.join(dateDir, free)); n += 1) free = `${name}-${n}`;
+    return free;
+}
+
 /** Built under a name nothing counts as a backup, and renamed once complete. */
 async function write(dateDir, name) {
     ownerOnlyDir(path.dirname(dateDir));
@@ -53,8 +60,9 @@ async function write(dateDir, name) {
     const partial = fs.mkdtempSync(path.join(dateDir, '.partial-'));
     try {
         const size = await copyInto(partial);
-        fs.renameSync(partial, path.join(dateDir, name));
-        return size;
+        const used = freeName(dateDir, name);
+        fs.renameSync(partial, path.join(dateDir, used));
+        return { size, used };
     } catch (error) {
         fs.rmSync(partial, { recursive: true, force: true });
         throw error;
@@ -73,8 +81,9 @@ async function run({ now, log, manual }, type = manual ? 'manual' : 'automatic')
             log('an automatic backup already exists for today');
             return { notifications: [] };
         }
-        size = await write(dateDir, name);
-        log(`result=success path=backups/${date}/${name}`);
+        const written = await write(dateDir, name);
+        size = written.size;
+        log(`result=success path=backups/${date}/${written.used}`);
     } catch (error) {
         status = 'failed';
         log(`result=failed: ${error.message}`);

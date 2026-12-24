@@ -98,6 +98,13 @@ it('makes a manual backup whatever exists, and one does not count as automatic',
     expect(fs.readdirSync(day).sort()).toEqual(['030007_manual', '030008_automatic', '030009_manual']);
 });
 
+it('keeps both of two manual backups in the same second', async () => {
+    expect(payload(await backup('manual')).status).toBe('success');
+    expect(payload(await backup('manual')).status).toBe('success');
+    expect(fs.readdirSync(day)).toEqual(['030007_manual', '030007_manual-2']);
+    expect(log).toHaveBeenLastCalledWith(expect.stringContaining('030007_manual-2'));
+});
+
 it('reports failed when the directory cannot be written', async () => {
     fs.writeFileSync(root, 'not a directory');
     const result = await backup();

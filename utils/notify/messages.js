@@ -184,6 +184,9 @@ function truncate(message, tail) {
     return `${kept.join('\n').trimEnd()}\n${note}${tail}`;
 }
 
+// It goes in italics, which must close on the same line
+const serverName = (payload) => text(payload.server?.name).replaceAll(/\s+/g, ' ').trim();
+
 /** `title` with a line for each entry, or with upstream's count of them. */
 function list(title, entries, line) {
     if (!entries) return '';
@@ -194,7 +197,7 @@ function list(title, entries, line) {
 function buildTelegramMessage(payload, test = false) {
     const esc = escapeTelegram;
     // An empty italic is refused, so no name means no line
-    const server = payload.server?.name ? `Server: _${esc(payload.server.name)}_\n` : '';
+    const server = serverName(payload) ? `Server: _${esc(serverName(payload))}_\n` : '';
     const heading = (title) => `${APP_NAME}: ${title}\n${server}`;
     const builders = {
         test: () => `${APP_NAME}: Test\n\n${esc(payload.message)}\n\n`,
@@ -243,7 +246,7 @@ const each = (entries, line) => (Array.isArray(entries) ? entries.map(line) : en
 
 function buildMattermostMessage(payload, test = false) {
     const plain = text;
-    const server = `Server: _${text(payload.server?.name)}_\n`;
+    const server = `Server: _${serverName(payload)}_\n`;
     const heading = (title) => `##### ${APP_NAME}: ${title}\n${server}`;
     const warning = (title) => `##### :warning: ${APP_NAME}: ${title}\n${server}`;
     const builders = {
