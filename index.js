@@ -132,11 +132,18 @@ if (require.main === module) {
     if (!process.env.DOCKWATCH_API_KEY || process.env.DOCKWATCH_API_KEY === 'dockwatch') {
         console.warn('WARNING: DOCKWATCH_API_KEY is the public default. Set your own key.');
     }
-    schedule.start();
 }
 
-app.listen(PORT, () => {
+// Express passes a listen error to this callback
+app.listen(PORT, (error) => {
+    if (error) {
+        console.error(`Dockwatch Agent cannot listen on port ${PORT}: ${error.message}`);
+        // Tests load this module in parallel, so only the program itself exits
+        if (require.main === module) process.exit(1);
+        return;
+    }
     console.log(`Dockwatch Agent listening on port ${PORT}`);
+    if (require.main === module) schedule.start();
 });
 
 module.exports = app;

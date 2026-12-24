@@ -2,6 +2,9 @@ import { createRequire } from 'module';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { loadApp } from '../helpers/app.mjs';
 
 const require = createRequire(import.meta.url);
@@ -41,7 +44,13 @@ describe('isDue', () => {
         expect(now.getSeconds()).toBe(41);
     });
 
-    it.each(['nope', '', '99 * * * *', '* * * * * *', '2026-01-05T02:03:00'])('throws on %j', (expression) => {
+    // 1 January 2023 was a Sunday, so every nickname matches its midnight
+    it.each(['@yearly', '@annually', '@monthly', '@weekly', '@daily', '@midnight', '@hourly', ' @DAILY '])('accepts %j', (expression) => {
+        expect(isDue(expression, new Date(2023, 0, 1, 0, 0, 30))).toBe(true);
+        expect(isDue(expression, new Date(2023, 0, 1, 0, 1))).toBe(false);
+    });
+
+    it.each(['nope', '', '99 * * * *', '* * * * * *', '2026-01-05T02:03:00', '@reboot', '@daily *', '@often'])('throws on %j', (expression) => {
         expect(() => isDue(expression, at(2, 3))).toThrow(Error);
     });
 });
@@ -133,6 +142,18 @@ describe('tick', () => {
         expect(due.run).not.toHaveBeenCalled();
     });
 
+    it('logs a due job it skips because the last run is still active', async () => {
+        const gate = deferred();
+        JOBS.push(job('busy', { run: () => gate.promise, due: (now) => now.getMinutes() < 5 }));
+        await tick(at(2, 3));
+        await tick(at(2, 7));
+        expect(quiet).not.toHaveBeenCalledWith(expect.stringContaining('still active'));
+        await tick(at(2, 4));
+        expect(logOf('busy')).toContain('skipped: the previous run is still active');
+        gate.resolve();
+        await flush();
+    });
+
     it('neither waits for a job nor starts it again while it runs', async () => {
         const gate = deferred();
         const slow = job('slow', { run: vi.fn(() => gate.promise) });
@@ -190,6 +211,18 @@ describe('runJob', () => {
         expect(await runJob('a')).toBe('failed');
         expect(logOf('a')).toContain('kaput');
         expect(await runJob('a')).toBe('ran');
+    });
+
+    it.each([undefined, null, 'plain text'])('returns failed when a job rejects with %j', async (reason) => {
+        JOBS.push(job('a', { run: () => Promise.reject(reason) }));
+        expect(await runJob('a')).toBe('failed');
+        expect(logOf('a')).toContain(`failed: ${reason}`);
+    });
+
+    it('carries on when a due check throws something that is not an Error', async () => {
+        const bad = job('bad', { due: () => { throw null; } });
+        expect(await tick(at(2, 3), [bad, job('good')])).toEqual(['good']);
+        expect(logOf('bad')).toContain('not scheduled: null');
     });
 
     it('uses the context it is given', async () => {
@@ -263,6 +296,23 @@ describe('start', () => {
         await vi.advanceTimersByTimeAsync(60_000);
         expect(seen).toEqual([[2, 0]]);
         stop();
+    });
+});
+
+describe('index.js', () => {
+    const index = fileURLToPath(new URL('../../index.js', import.meta.url));
+
+    it('exits with an error when its port is taken', async () => {
+        const holder = net.createServer();
+        await new Promise((resolve) => holder.listen(0, resolve));
+        const env = { ...process.env, PORT: String(holder.address().port) };
+        const { error, stderr } = await new Promise((resolve) => {
+            execFile(process.execPath, [index], { env, timeout: 4000 }, (error, stdout, stderr) => resolve({ error, stderr }));
+        });
+        holder.close();
+        // Not killed by the timeout: the process ended by itself
+        expect(error).toMatchObject({ code: 1, killed: false });
+        expect(stderr).toContain('EADDRINUSE');
     });
 });
 

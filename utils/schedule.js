@@ -5,16 +5,20 @@ const { appendLog } = require('./logger');
 
 const MINUTE_MS = 60_000;
 
-/** Whether a 5-field cron expression matches the minute of `now`. Throws if invalid. */
+// @reboot is left out: a tick has no start-up to match
+const NICKNAME = /^@(yearly|annually|monthly|weekly|daily|midnight|hourly)$/i;
+
+/** Whether a 5-field cron expression or nickname matches the minute of `now`. Throws if invalid. */
 function isDue(expression, now) {
-    // croner would also take a date, a nickname or a seconds field
-    if (String(expression).trim().split(/\s+/).length !== 5) {
+    const pattern = String(expression).trim();
+    // croner would also take a date or a seconds field
+    if (!NICKNAME.test(pattern) && pattern.split(/\s+/).length !== 5) {
         throw new Error(`Invalid cron expression: ${expression}`);
     }
     // Five fields only match at second 0
     const minute = new Date(now);
     minute.setSeconds(0, 0);
-    return new Cron(expression, { mode: '5-part' }).match(minute);
+    return new Cron(pattern, { mode: '5-part' }).match(minute);
 }
 
 /** A whole number setting of at least `min`, else the default. */
@@ -78,7 +82,7 @@ async function execute(job, ctx) {
         await job.run(ctx);
         return 'ran';
     } catch (error) {
-        ctx.log(`failed: ${error.message}`);
+        ctx.log(`failed: ${error?.message ?? error}`);
         return 'failed';
     } finally {
         running.delete(job.name);
@@ -100,9 +104,12 @@ async function tick(now, jobs = JOBS) {
     for (const job of jobs) {
         const ctx = context(job.name, { now, settings });
         try {
-            if (!job.due(now, settings) || blocked(job, settings)) continue;
+            if (!job.due(now, settings)) continue;
+            const reason = blocked(job, settings);
+            if (reason === 'running') ctx.log('skipped: the previous run is still active');
+            if (reason) continue;
         } catch (error) {
-            ctx.log(`not scheduled: ${error.message}`);
+            ctx.log(`not scheduled: ${error?.message ?? error}`);
             continue;
         }
         started.push(job.name);
