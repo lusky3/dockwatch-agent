@@ -10,6 +10,8 @@ LABEL org.opencontainers.image.title="Dockwatch Agent" \
 
 RUN apk add --no-cache python3 make g++ docker-cli docker-cli-compose tzdata
 
+COPY --from=ghcr.io/regclient/regctl:v0.12.0 /regctl /usr/local/bin/regctl
+
 WORKDIR /app
 
 COPY package*.json ./
