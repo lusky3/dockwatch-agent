@@ -29,7 +29,16 @@ function whole(value, min, fallback) {
 
 const always = () => true;
 const everyMinutes = (n) => (now) => now.getMinutes() % n === 0;
-const clock = (now) => [now.getHours(), now.getMinutes()].map((part) => String(part).padStart(2, '0')).join(':');
+const hhmm = (...parts) => parts.map((part) => String(part).padStart(2, '0')).join(':');
+
+// Upstream's normalizeBackupTime(): HH:MM on a ten-minute mark, 03:00 if unreadable
+function normalizeBackupTime(value) {
+    const match = /^(\d{1,2}):(\d{2})/.exec(value ?? '');
+    if (!match) return '03:00';
+    const hours = Math.min(23, Number(match[1]));
+    const total = hours * 60 + Math.round(Math.min(59, Number(match[2])) / 10) * 10;
+    return hhmm(Math.floor(total / 60) % 24, total % 60);
+}
 
 /** When each job runs, and the setting that turns it off. */
 const SCHEDULES = {
@@ -47,7 +56,7 @@ const SCHEDULES = {
         due: (now, settings) => now.getMinutes() === 0 && now.getHours() === whole(settings.autoPruneHour, 0, 12),
         disabledKey: 'taskPruneDisabled',
     },
-    backup: { due: (now, settings) => clock(now) === (settings.backupTime || '03:00'), disabledKey: null },
+    backup: { due: (now, settings) => hhmm(now.getHours(), now.getMinutes()) === normalizeBackupTime(settings.backupTime), disabledKey: null },
 };
 
 /** {name, due, disabledKey, run}. A job's run(ctx) may resolve {notifications}. */

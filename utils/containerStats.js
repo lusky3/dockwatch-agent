@@ -170,4 +170,4 @@ function getUsageMetrics() {
     }));
 }
 
-module.exports = { getState, getContainerStats, getOverviewStats, getUsageMetrics };
+module.exports = { getState, getContainerStats, getOverviewStats, getUsageMetrics, byteConversion };

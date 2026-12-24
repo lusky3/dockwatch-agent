@@ -101,9 +101,22 @@ describe('SCHEDULES', () => {
     });
 
     it('backup is due at backupTime, 03:00 when blank', () => {
-        expect(due('backup', at(4, 5), { backupTime: '04:05' })).toBe(true);
-        expect(due('backup', at(4, 6), { backupTime: '04:05' })).toBe(false);
+        expect(due('backup', at(4, 10), { backupTime: '04:10' })).toBe(true);
+        expect(due('backup', at(4, 11), { backupTime: '04:10' })).toBe(false);
         expect(due('backup', at(3, 0), { backupTime: '' })).toBe(true);
+    });
+
+    // As upstream's normalizeBackupTime()
+    it.each([
+        ['3:00', 3, 0],
+        ['04:05', 4, 10],
+        ['04:04:59', 4, 0],
+        ['4:55', 5, 0],
+        ['23:55', 0, 0],
+        ['99:99', 0, 0],
+        ['nope', 3, 0],
+    ])('backup at a stored %j is due at %i:%i', (backupTime, hour, minute) => {
+        expect(due('backup', at(hour, minute), { backupTime })).toBe(true);
     });
 });
 
