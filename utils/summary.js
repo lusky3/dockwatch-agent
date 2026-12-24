@@ -1,5 +1,6 @@
 // Says at each start what the saved settings will do, since they act on their own.
 const crypto = require('node:crypto');
+const { scheduledCommands } = require('../jobs/commands');
 const { truthy } = require('../middleware/params');
 const { runStrict } = require('./dockerCli');
 const { readJsonFile } = require('./fileStore');
@@ -35,6 +36,7 @@ function activitySummary(names = storedNames()) {
         ...(Number(settings.updates) === 1 ? ['New containers will be updated automatically'] : []),
         `Set to restart on a schedule: ${those((row) => Boolean(row.autoRestart))}`,
         `Set to restart when unhealthy: ${those((row) => truthy(row.restartUnhealthy))}`,
+        `Scheduled commands: ${orNone(scheduledCommands().map(({ command, container, cron }) => `${command}${container ? ` ${container}` : ''} (${cron})`))}`,
         `Pruned: ${orNone(Object.keys(PRUNES).filter((key) => truthy(settings[key])).map((key) => PRUNES[key]))}`,
         `Tasks turned off: ${orNone(Object.keys(SCHEDULES).filter((name) => isDisabled(SCHEDULES[name], settings)))}`,
         `Schedules use the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}`,

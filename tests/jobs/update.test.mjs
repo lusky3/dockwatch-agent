@@ -318,8 +318,74 @@ describe('a failed replacement', () => {
         web();
         host.onCreate = () => { throw new Error('invalid mount'); };
         host.fail = (args) => args[1] === 'start' && 'device busy';
-        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('web is left stopped') });
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('web: left stopped') });
         expect(host.state()).toEqual({ web: false });
+        expect(logged()).toContain('start or remove it');
+    });
+
+    describe('that leaves the old container stopped', () => {
+        beforeEach(async () => {
+            web();
+            host.crashing.add('web');
+            host.fail = (args) => args[1] === 'start' && !host.find('web').isNew && 'device busy';
+            await replace('web');
+            host.crashing.clear();
+            t.calls.length = 0;
+        });
+
+        // It would be recreated stopped, and the old one removed, as if nobody had wanted it to run
+        it('is not updated again until it runs', async () => {
+            expect(await replace('web')).toEqual({ status: 'failed', reason: 'an earlier update of web is unfinished' });
+            expect(host.changes()).toEqual([]);
+            await recover(log);
+            expect(host.changes()).toEqual([START, START]);
+            expect((await replace('web')).status).toBe('failed');
+            expect(host.find('web').Id).toBe(id('a'));
+            expect(host.images[OLD]).toBeDefined();
+            expect(update.unfinished()).toBe(true);
+
+            host.fail = () => null;
+            await recover(log);
+            expectRestored();
+            expect((await replace('web')).status).toBe('updated');
+            expect(host.state()).toEqual({ web: true });
+        });
+
+        it('is left alone once someone has started it', async () => {
+            host.find('web').State.Running = true;
+            await recover(log);
+            expect(host.changes()).toEqual([]);
+            expect(journal()).toBeNull();
+        });
+
+        it('is forgotten once someone has removed it', async () => {
+            host.containers.length = 0;
+            await recover(log);
+            expect(host.changes()).toEqual([]);
+            expect(journal()).toBeNull();
+        });
+    });
+
+    it('keeps trying to start an old container that came back for a finished replacement', async () => {
+        host.add('web-dwa-old', { id: id('a'), running: false });
+        writeJournal({ web: { committed: true, containers: [{ name: 'web', id: id('a'), wasRunning: true }] } });
+        host.fail = (args) => args[1] === 'start' && 'device busy';
+        await recover(log);
+        expect(host.state()).toEqual({ web: false });
+        host.fail = () => null;
+        await recover(log);
+        expectRestored();
+    });
+
+    it('starts a dependent once its parent can be started', async () => {
+        withDependents();
+        host.crashing.add('dep');
+        host.fail = (args) => args[1] === 'start' && !host.find(args[2]).isNew && 'device busy';
+        await replace('web');
+        expect(host.state()).toEqual({ web: false, dep: false, idle: false });
+        host.fail = () => null;
+        await recover(log);
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
         expect(journal()).toBeNull();
     });
 

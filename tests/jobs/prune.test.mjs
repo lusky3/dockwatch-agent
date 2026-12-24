@@ -206,7 +206,7 @@ describe('mutual exclusion with updates', () => {
 describe('during an update', () => {
     it.each([
         ['a container is being replaced', () => vi.spyOn(update, 'replacing').mockReturnValue(new Set(['web'])), 'web is being updated'],
-        ['an update is pulling', () => vi.spyOn(update, 'updating').mockReturnValue(true), 'an update is in progress'],
+        ['an update is pulling', () => vi.spyOn(update, 'updating').mockReturnValue(true), 'an update or restart is in progress'],
         ['an update is unfinished', () => vi.spyOn(update, 'unfinished').mockReturnValue(true), 'an earlier update is unfinished'],
     ])('does nothing while %s', async (_, arrange, why) => {
         docker();
@@ -214,6 +214,19 @@ describe('during an update', () => {
         expect(await job()).toEqual({ notifications: [] });
         expect(prunes()).toEqual([]);
         expect(logged()).toContain(why);
+    });
+
+    it('names the containers of an unfinished update', async () => {
+        docker();
+        const journal = require('node:path').join(t.dir, 'update-journal.json');
+        require('node:fs').writeFileSync(journal, JSON.stringify({ web: { committed: false, containers: [{ name: 'web', id: id('a'), wasRunning: true }] } }));
+        try {
+            await job();
+        } finally {
+            require('node:fs').rmSync(journal);
+        }
+        expect(prunes()).toEqual([]);
+        expect(logged()).toContain('nothing pruned: an earlier update is unfinished (web)');
     });
 
     it('checks again before each prune command', async () => {

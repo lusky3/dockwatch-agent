@@ -10,6 +10,8 @@ const { JOBS, SCHEDULES, runJob } = require('../../utils/schedule.js');
 const NOW = new Date(2026, 0, 15, 3, 0, 0);
 const log = vi.fn();
 const logged = () => log.mock.calls.flat().join('\n');
+/** Every docker call but the look at what a command is aimed at. */
+const ran = () => t.args().filter((a) => !(a[1] === 'inspect' || (a[0] === 'ps' && a.includes('--no-trunc'))));
 const command = (fields) => ({ command: 'docker/container/stop', container: 'web', parameters: '', servers: 1, cron: '0 3 * * *', ...fields });
 const job = async (commands) => {
     t.fileStore.writeJsonFile('commands', commands);
@@ -34,13 +36,13 @@ it('is registered with the scheduler', () => {
 
 it('runs a due local command once', async () => {
     await job({ a: command() });
-    expect(t.args()).toEqual([['container', 'stop', 'web']]);
+    expect(ran()).toEqual([['container', 'stop', 'web']]);
     expect(logged()).toContain('docker/container/stop');
 });
 
 it('does not run a command for another server, one not due, or one without a schedule', async () => {
     await job({ a: command({ servers: 2 }), b: command({ cron: '0 4 * * *' }), c: command({ cron: [] }), d: command({ cron: '' }), e: null });
-    expect(t.args()).toEqual([]);
+    expect(ran()).toEqual([]);
     expect(logged()).toContain('another server');
 });
 
@@ -60,14 +62,14 @@ it.each([
 
 it('maps the old names and keeps the new ones in the file', async () => {
     await job({ a: command({ command: 'docker-stopContainer' }), b: command({ command: 'docker-port', cron: '0 4 * * *' }) });
-    expect(t.args()).toEqual([['container', 'stop', 'web']]);
+    expect(ran()).toEqual([['container', 'stop', 'web']]);
     const stored = t.fileStore.readJsonFile('commands');
     expect([stored.a.command, stored.b.command]).toEqual(['docker/container/stop', 'docker/container/ports']);
 });
 
 it('logs an unknown command and runs the others', async () => {
     await job({ a: command({ command: 'docker/container/remove' }), b: command({ command: 'constructor' }), c: command() });
-    expect(t.args()).toEqual([['container', 'stop', 'web']]);
+    expect(ran()).toEqual([['container', 'stop', 'web']]);
     expect(logged()).toContain('unknown command: docker/container/remove');
     expect(logged()).toContain('unknown command: constructor');
 });
@@ -75,13 +77,13 @@ it('logs an unknown command and runs the others', async () => {
 it('logs an invalid schedule once and runs the others', async () => {
     await job({ a: command({ cron: 'soon' }), b: command() });
     await job({ a: command({ cron: 'soon' }) });
-    expect(t.args()).toEqual([['container', 'stop', 'web']]);
+    expect(ran()).toEqual([['container', 'stop', 'web']]);
     expect(logged().match(/'soon' is not a valid cron expression/g)).toHaveLength(1);
 });
 
 it('keeps the checks of the handler', async () => {
     await job({ a: command({ container: '--all' }), b: command({ container: '' }), c: command({ command: 'docker/container/shell' }) });
-    expect(t.args()).toEqual([]);
+    expect(ran()).toEqual([]);
     expect(logged()).toContain('400: Invalid name, image or id');
     expect(logged()).toContain('400: Missing name parameter');
     expect(logged()).toContain('400: Missing params parameter');
@@ -92,13 +94,82 @@ it.each([
     'up -y', 'create -y', 'up --yes', 'up --y', 'up --yes=true', 'up --y=1', 'up -dy', 'up -y=true', 'up "-y"', "up --ye''s",
 ])('refuses a compose command that can remove volumes: %s', async (parameters) => {
     await job({ a: command({ command: 'docker/compose/command', parameters }) });
-    expect(t.args()).toEqual([]);
+    expect(ran()).toEqual([]);
     expect(logged()).toContain('can remove volumes');
 });
 
 it.each(['up -d', 'down', 'pull', 'up -d --force-recreate'])('runs a compose command that cannot: %s', async (parameters) => {
     await job({ a: command({ command: 'docker/compose/command', parameters }) });
-    expect(t.args()).toHaveLength(1);
+    expect(ran()).toHaveLength(1);
+});
+
+describe("the agent's own container", () => {
+    const SELF = {
+        Id: 'a'.repeat(64), Name: '/agent',
+        Config: { Labels: {
+            'org.opencontainers.image.title': 'Dockwatch Agent', 'com.docker.compose.project': 'tools',
+            'com.docker.compose.service': 'watcher', 'com.docker.compose.depends_on': 'proxy:service_started:false',
+        } },
+    };
+    const WEB = { Id: 'b'.repeat(64), Name: '/web', Config: { Labels: {} } };
+    const find = (ref) => [SELF, WEB].filter((c) => c.Name === `/${ref}` || c.Id.startsWith(ref));
+    beforeEach(() => t.docker((args) => {
+        if (args[0] === 'ps') return { stdout: `${SELF.Id}\n${WEB.Id}\n` };
+        if (args[1] === 'inspect') return { stdout: lines(...args.slice(2, args.indexOf('--format')).flatMap(find)) };
+        return {};
+    }));
+
+    it.each(['stop', 'restart', 'shell'].flatMap((name) => ['agent', 'aaaaaaaaaaaa'].map((ref) => [name, ref])))('is not the target of %s, by %s', async (name, container) => {
+        await job({ a: command({ command: `docker/container/${name}`, container, parameters: 'kill 1' }) });
+        expect(ran()).toEqual([]);
+        expect(logged()).toContain(`docker/container/${name} ${container} not run: it is this agent's own container`);
+    });
+
+    it('is not the target under an old name of the command', async () => {
+        await job({ a: command({ command: 'docker-stopContainer', container: 'agent' }) });
+        expect(ran()).toEqual([]);
+    });
+
+    it.each([
+        ['watcher', 'restart'], ['agent', 'up -d'], ['proxy', 'down'], ['web', '-f /c.yml stop "watcher"'], ['web', "kill watch''er"],
+        ['web', 'up -d --scale watcher=0'], ['web', 'up -d --remove-orphans'], ['web', '-p tools up -d --remove-orphans=true'],
+    ])('is not touched by a compose command for %s: %s', async (container, parameters) => {
+        await job({ a: command({ command: 'docker/compose/command', container, parameters }) });
+        expect(ran()).toEqual([]);
+        expect(logged()).toContain("not run: it can stop this agent's own container");
+    });
+
+    it.each(['up -d', '-p shop up -d --remove-orphans', '--project-name=shop down --remove-orphans'])('does not hold back other compose commands: %s', async (parameters) => {
+        await job({ a: command({ command: 'docker/compose/command', parameters }) });
+        expect(ran()).toHaveLength(1);
+    });
+
+    it.each(['inspect', 'ports', 'start'])('can be the target of %s', async (name) => {
+        await job({ a: command({ command: `docker/container/${name}`, container: 'agent' }) });
+        expect(logged()).toContain('answered');
+    });
+
+    it('is assumed when Docker cannot say', async () => {
+        t.docker((args) => (args[1] === 'inspect' ? { code: 1, stderr: 'Cannot connect' } : {}));
+        await job({ a: command() });
+        expect(ran()).toEqual([]);
+        expect(logged()).toContain('docker/container/stop failed: Cannot connect');
+    });
+
+    it('is not assumed for a container that does not exist', async () => {
+        t.docker((args) => (args[1] === 'inspect' ? { code: 1, stderr: 'Error response from daemon: No such container: web' } : {}));
+        await job({ a: command() });
+        expect(ran()).toEqual([['container', 'stop', 'web']]);
+    });
+});
+
+it.each([['docker/container/restart', ''], ['docker/compose/command', 'restart']])('holds prunes off during %s', async (name, parameters) => {
+    const seen = [];
+    t.docker((args) => { if (args[1] !== 'inspect' && args[0] !== 'ps') seen.push(update.updating()); return {}; });
+    await job({ a: command({ command: name, parameters }) });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen).not.toContain(false);
+    expect(update.updating()).toBe(false);
 });
 
 describe('the log', () => {
@@ -130,14 +201,14 @@ describe('a network command that removes', () => {
     it.each(['prune -f', 'rm lonely', 'remove lonely', '"prune" -f', "r''m lonely"])('is not run during an update: %s', async (parameters) => {
         vi.spyOn(update, 'replacing').mockReturnValue(new Set(['web']));
         await network(parameters);
-        expect(t.args()).toEqual([]);
+        expect(ran()).toEqual([]);
         expect(logged()).toContain('not run: web is being updated');
     });
 
     it.each([['is pulling', 'updating'], ['was left unfinished', 'unfinished']])('is not run while an update %s', async (_, state) => {
         vi.spyOn(update, state).mockReturnValue(true);
         await network('prune -f');
-        expect(t.args()).toEqual([]);
+        expect(ran()).toEqual([]);
     });
 
     it('is run otherwise, holding updates back meanwhile', async () => {
@@ -159,7 +230,7 @@ describe('a network command that removes', () => {
     it('leaves listing alone', async () => {
         vi.spyOn(update, 'updating').mockReturnValue(true);
         await network('ls');
-        expect(t.args()).toEqual([['network', 'ls']]);
+        expect(ran()).toEqual([['network', 'ls']]);
     });
 });
 
@@ -193,7 +264,7 @@ it('runs the commands when the migrated names cannot be saved', async () => {
     const fs = require('node:fs');
     vi.spyOn(fs, 'writeFileSync').mockImplementation(() => { throw new Error('disk is full'); });
     await runAt(NOW);
-    expect(t.args()).toEqual([['container', 'stop', 'web']]);
+    expect(ran()).toEqual([['container', 'stop', 'web']]);
     expect(logged()).toContain('new command names not saved: disk is full');
 });
 
@@ -221,7 +292,7 @@ describe('server/task/run', () => {
         t.reset();
         expect(await task('prune')).toBe('prune -><br>Task is disabled in the settings<br>prune <-');
         expect(await runJob('prune')).toBe('disabled');
-        expect(t.args()).toEqual([]);
+        expect(ran()).toEqual([]);
     });
 
     it.each(['sse', 'security', 'telemetry', 'aliasFile', 'server', 'session', 'icons', 'constructor'])('does not support %s', async (name) => {

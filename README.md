@@ -38,7 +38,9 @@ Added as a remote server in Dockwatch, the agent serves:
 ## Scheduled jobs
 
 > **Warning**
-> From version 2.1 the agent acts on the settings saved on it, starting with the first run after an upgrade. Version 2.0 stored them and did nothing. If a container was set to update, or pruning was switched on, that now happens. Check the settings of the node in Dockwatch before you upgrade. At each start the agent logs what is switched on (`docker logs dockwatch-agent`, lines with `cron-summary`).
+> From version 2.1 the agent acts on the settings saved on it, starting with the first run after an upgrade. Version 2.0 stored them and did nothing. If a container was set to update, or pruning was switched on, that now happens. Check the settings of the node in Dockwatch before you upgrade. Scheduled commands saved for the node start to run as well. At each start the agent logs what is switched on (`docker logs dockwatch-agent`, lines with `cron-summary`).
+>
+> **Set `TZ` on the agent before you upgrade**, such as `TZ=Europe/Berlin`. Without it every schedule runs in UTC, so a restart meant for the night can come in the middle of the day.
 
 You set all of this in Dockwatch, on the node's own pages.
 
@@ -47,7 +49,7 @@ You set all of this in Dockwatch, on the node's own pages.
 | `state` | every `stateCronTime` minutes (5) | Stores the container list. Reports containers that were added or removed or that changed state, and high CPU or memory use. Gives new containers the default update settings. |
 | `stats` | every minute | Stores the resource usage of each container |
 | `commands` | every minute | Runs the scheduled commands that are due, if they are for the node itself |
-| `pulls` | every minute, for the containers whose own schedule is due | Checks the registry for a newer image and reports it, or updates the container. Also does the scheduled restarts. |
+| `pulls` | every minute, for the containers whose own schedule is due | Checks the registry for a newer image and reports it, or updates the container. Also does the scheduled restarts, which start a stopped container too. |
 | `health` | every 15 minutes | Reports unhealthy containers, and restarts those set to restart when unhealthy |
 | `housekeeper` | every 10 minutes | Trims logs and usage history, removes old backups, and drops the settings of containers gone for 14 days |
 | `prune` | daily at `autoPruneHour` (12) | Removes unused images, volumes and networks, each only if it is switched on |
@@ -82,15 +84,19 @@ The paused, `--rm`, swarm, shared namespace and socket proxy rules, and the agen
 - Volumes: **only unnamed ones** that no container uses. Named volumes are never pruned, unlike in Dockwatch itself. This needs Docker API 1.42 (Docker 23) or later. With an older one volumes are not pruned at all, because Docker would remove named ones too.
 - Networks: those that no container uses.
 
-Nothing is pruned while an update is running or unfinished.
+Nothing is pruned while an update or a scheduled or health restart is running, or while an update is unfinished. The log of `prune` then says so and names the containers.
 
 ### Scheduled commands
+
+A command that could stop the agent itself is refused: a stop, a restart or a shell command aimed at its own container, and a Compose command that names it, its service or a service it depends on. So is a Compose command with `--remove-orphans`, unless `-p` names a project other than the agent's.
 
 A Compose command that can remove volumes is refused: one with `-v`, `--volumes`, `-y` or `--yes`. The output of commands is not logged, only whether they were answered and how long the answer was, since it can contain secrets.
 
 ### Known limits
 
 - An update that fails is tried again each time the schedule comes round, with a short outage each time. Set such a container to check only until the image is fixed.
+- A failed update is announced only as "update available". The reason is in the log of `pulls`.
+- If the old container cannot be started after a failed update, the agent tries again on each run of `pulls`. Until it runs, or you remove it, that container is not updated and nothing is pruned.
 - A container that starts to fail more than 5 seconds after its update is not put back.
 - When the clocks go back, a job set for the repeated hour runs twice. When they go forward, one set for the skipped hour does not run that day.
 - A container that is on several networks keeps the MAC addresses it had on all but the first, including those Docker generated.
@@ -105,7 +111,7 @@ The primary waits `remoteServerTimeout` seconds (20 by default) for each call, t
 
 ## Upgrading from 2.0
 
-The database needs no changes. Read [the warning above](#scheduled-jobs) first: saved settings start to act.
+The database needs no changes. Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set.
 
 ## Upgrading from 1.x
 

@@ -21,6 +21,7 @@ beforeEach(() => {
     for (const key of ['taskPullsDisabled', 'taskPruneDisabled']) setting(key, '0');
     setting('updates', '2');
     t.fileStore.writeJsonFile('state', []);
+    t.fileStore.writeJsonFile('commands', {});
 });
 
 describe('activitySummary', () => {
@@ -46,8 +47,26 @@ describe('activitySummary', () => {
     it('says so when nothing will act', () => {
         expect(activitySummary()).toEqual([
             'Set to update automatically: none', 'Set to restart on a schedule: none', 'Set to restart when unhealthy: none',
-            'Pruned: none', 'Tasks turned off: none', `Schedules use the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}`,
+            'Scheduled commands: none', 'Pruned: none', 'Tasks turned off: none', `Schedules use the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}`,
         ]);
+    });
+
+    it('lists the scheduled commands of this node, without their parameters', () => {
+        t.fileStore.writeJsonFile('commands', {
+            a: { command: 'docker/container/stop', container: 'web', parameters: '', servers: 1, cron: '0 3 * * *' },
+            b: { command: 'docker-exec', container: 'db', parameters: 'echo hunter2', servers: '1', cron: '5 4 * * *' },
+            c: { command: 'docker/networks', container: '', parameters: 'prune -f', servers: 1, cron: '0 5 * * 0' },
+            d: { command: 'docker/container/stop', container: 'elsewhere', servers: 2, cron: '0 3 * * *' },
+            e: { command: 'docker/container/stop', container: 'unscheduled', servers: 1, cron: '' },
+            f: null,
+        });
+        expect(activitySummary()).toContain('Scheduled commands: docker/container/stop web (0 3 * * *), docker/container/shell db (5 4 * * *), docker/networks (0 5 * * 0)');
+        expect(t.fileStore.readJsonFile('commands').b.command).toBe('docker-exec');
+    });
+
+    it.each(['text', [], null])('survives a commands file of %j', (contents) => {
+        t.fileStore.writeJsonFile('commands', contents);
+        expect(activitySummary()).toContain('Scheduled commands: none');
     });
 
     it('counts rows of containers it has no name for', () => {

@@ -134,6 +134,8 @@ function writeJournal(name, group) {
 
 /** Whether an update still has to be finished or undone by recover(). */
 const unfinished = () => Object.keys(readJournal()).length > 0;
+/** The containers of those updates. */
+const unfinishedNames = () => new Set(Object.values(readJournal()).flatMap((group) => group.containers.map((entry) => entry.name)));
 
 const active = new Set();
 /** The names being replaced now, which come and go in Docker's list. */
@@ -255,16 +257,20 @@ async function updateBlocker(name) {
 
 // --- Undo and finish. Both look at what is there first, so they can be run again after a kill. ---
 
+/**
+ * Rejects if the container is left stopped, so that the journal keeps that it
+ * should run: recover() tries again until it runs or someone has removed it.
+ */
 async function startAgain(name, log) {
     for (let attempt = 1; ; attempt += 1) {
         try {
             log(`starting ${name}`);
             await start(name);
-            return null;
+            return;
         } catch (error) {
             // Rejects if Docker is away, and so leaves this to recover()
-            if ((await needContainer(name)).State?.Running) return null;
-            if (attempt === 2) return `${name} is left stopped: ${reasonOf(error)}`;
+            if ((await needContainer(name)).State?.Running) return;
+            if (attempt === 2) throw new Error(`left stopped, start or remove it: ${reasonOf(error)}`);
             await sleep(upDelayMs);
         }
     }
@@ -282,8 +288,9 @@ async function hasLostNetwork(row) {
 
 /**
  * Puts an old container back under its name, running if it was. A running one
- * that has lost the network of its parent is restarted.
- * @returns {Promise<string|null>} what could not be put right, if anything
+ * that has lost the network of its parent is restarted. Rejects if it is worth
+ * another try.
+ * @returns {Promise<string|null>} what could not be put right for good, if anything
  */
 async function restore({ name, id, wasRunning }, log) {
     const old = await findById(id);
@@ -306,7 +313,8 @@ async function restore({ name, id, wasRunning }, log) {
         log(`stopping ${name}, to rejoin the network`);
         await stop(name, old);
     }
-    return startAgain(name, log);
+    await startAgain(name, log);
+    return null;
 }
 
 /**
@@ -373,6 +381,10 @@ async function swap({ name, wasRunning }, row, dependencies, log) {
     if (!await staysUp(id)) throw new Error(`the new ${name} did not stay up`);
 }
 
+function refuseUnfinished(name) {
+    if (unfinishedNames().has(name)) throw new Error(`an earlier update of ${name} is unfinished`);
+}
+
 /** The checks that need the group's turn, and its journal entry. Nothing has been changed until this resolves. */
 async function prepare(names, before, beforeImage) {
     const { rows, blocker } = await inspectGroup(names);
@@ -381,12 +393,9 @@ async function prepare(names, before, beforeImage) {
     if (hold) throw new Error(hold);
     const images = [beforeImage, ...await Promise.all(rows.slice(1).map((row) => needImage(row.Image, row.Name.slice(1))))];
     const sources = await Promise.all(rows.map((row, i) => withOwnMac(withoutImageDefaults(row, images[i]))));
-    const journal = readJournal();
     for (const name of names) {
-        const earlier = Object.values(journal).some((group) => group.containers.some((entry) => entry.name === name));
-        if (earlier || await findByName(aside(name))) {
-            throw new Error(`an earlier update of ${name} is unfinished, see ${aside(name)}`);
-        }
+        refuseUnfinished(name);
+        if (await findByName(aside(name))) throw new Error(`an earlier update of ${name} is unfinished, see ${aside(name)}`);
     }
     const containers = rows.map((row, i) => ({ name: names[i], id: row.Id, wasRunning: Boolean(row.State?.Running) }));
     writeJournal(names[0], { committed: false, containers });
@@ -447,6 +456,7 @@ function versionOf(image) {
 }
 
 async function replace(name, log) {
+    refuseUnfinished(name);
     const before = await needContainer(name);
     const blocker = blockerIn([before]);
     if (blocker) throw new Error(blocker);
@@ -524,8 +534,6 @@ async function recoverUnrecorded(name, log) {
     await restore({ name, id: old.Id, wasRunning: false }, log);
 }
 
-const unfinishedNames = () => new Set(Object.values(readJournal()).flatMap((group) => group.containers.map((entry) => entry.name)));
-
 async function setAsideNames() {
     const names = (await runStrict(['ps', '--all', '--format', '{{.Names}}'])).split(/[\n,]/);
     return names.filter((name) => name.endsWith(SUFFIX) && !name.includes('/')).map((name) => name.slice(0, -SUFFIX.length)).filter(Boolean);
@@ -557,4 +565,4 @@ const _setDelay = (upMs, createMs = ACTION_TIMEOUT_MS) => {
     createTimeoutMs = createMs;
 };
 
-module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, unfinished, replacing, updating, updateBlocker, reasonOf, _setDelay };
+module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };

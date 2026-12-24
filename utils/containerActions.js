@@ -6,6 +6,7 @@ const getDb = require('./database');
 const { run, runStreams, runStrict, runJson, assertRef } = require('./dockerCli');
 const { readJsonFile, writeJsonFile } = require('./fileStore');
 const { clearCache } = require('./processList');
+const { whileUpdating } = require('./pruneLock');
 const buildCreatePayload = require('./createPayload');
 const { truthy } = require('../middleware/params');
 
@@ -198,11 +199,13 @@ async function restart(name) {
  * Restarts a container, then those using its network, carrying on past failures.
  * They stay as they are if the container itself fails or does not stay up: stopped,
  * they could not join it again.
- * Queues each, so do not call it from inOrder().
+ * Queues each, so do not call it from inOrder(). Holds prunes off, which would
+ * take the network of a container that is stopped for a moment.
  * @returns {Promise<{name: string, ok: boolean, error: string|null}[]>}
  */
-async function restartWithDependencies(name) {
-    assertRef(name);
+const restartWithDependencies = async (name) => whileUpdating(() => restartAll(assertRef(name)));
+
+async function restartAll(name) {
     const dependencies = await refreshDependencies();
     const results = [];
     try {

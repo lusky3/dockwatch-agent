@@ -198,6 +198,33 @@ describe('restartWithDependencies', () => {
         expect(changes()).toEqual(['restart plain']);
     });
 
+    describe('and a prune', () => {
+        const { updating, whilePruning } = require('../../utils/pruneLock.js');
+        const settle = () => new Promise((resolve) => { setTimeout(resolve, 20); });
+
+        it('holds prunes off from before the first stop until the last start', async () => {
+            const seen = [];
+            t.docker((args) => { seen.push(updating()); return host(...VPN)(args); });
+            await actions.restartWithDependencies('vpn');
+            expect(new Set(seen)).toEqual(new Set([true]));
+            expect(updating()).toBe(false);
+        });
+
+        // The prune could be waiting for that queue
+        it('waits for a running prune without taking the queue of the container', async () => {
+            t.docker(host(...VPN));
+            let release;
+            const pruned = whilePruning(() => new Promise((resolve) => { release = resolve; }));
+            const restart = actions.restartWithDependencies('plain');
+            await settle();
+            expect(t.args()).toEqual([]);
+            await actions.inOrder('plain', async () => {});
+            release();
+            await Promise.all([pruned, restart]);
+            expect(changes()).toEqual(['restart plain']);
+        });
+    });
+
     it('reports every restart', async () => {
         t.docker(host(...VPN));
         expect(await actions.restartWithDependencies('vpn')).toEqual(
