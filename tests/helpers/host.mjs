@@ -86,7 +86,8 @@ export function fakeHost(t) {
                 if (parent && !host.find(parent)?.State.Running) return refused(`cannot join ${mode} of a non running container: ${parent}`);
                 if (parent && host.find(parent).State.Restarting) return refused(`Container ${parent} is restarting, wait until the container is running`);
             }
-            c.State = { Running: true, Restarting: Boolean(c.looping) || (Boolean(c.isNew) && host.crashing.has(nameOf(c))), StartedAt: tick() };
+            // Health is kept, so that a test decides when a container recovers
+            c.State = { Health: c.State.Health, Running: true, Restarting: Boolean(c.looping) || (Boolean(c.isNew) && host.crashing.has(nameOf(c))), StartedAt: tick() };
         },
         restart(c) {
             c.State.Running = false;
@@ -136,8 +137,15 @@ export function fakeHost(t) {
     function answer(args) {
         if (args[0] === 'ps') {
             const format = args.at(-1);
+            if (format === '{{json .}}') {
+                return { stdout: lines(...host.containers.map((c) => ({
+                    ID: c.Id, Names: nameOf(c), Image: c.Config.Image, State: c.State.Running ? 'running' : 'exited',
+                }))) };
+            }
             return { stdout: host.containers.map((c) => `${format.replace('{{.ID}}', c.Id).replace('{{.Names}}', nameOf(c))}\n`).join('') };
         }
+        // Nothing is measured here
+        if (args[0] === 'stats' || args[0] === 'images') return {};
         if (args[0] === 'inspect') return container(['container', ...args]);
         if (args[0] === 'container') return container(args);
         if (args[0] === 'image') return image(args);
