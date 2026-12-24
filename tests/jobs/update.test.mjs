@@ -156,6 +156,29 @@ describe('replaceContainer', () => {
         expect(logged()).toContain('conflict');
     });
 
+    it('touches nothing when a volume cannot be named, as the new container would get an empty one', async () => {
+        web({ Binds: ['/data'] }).Mounts = [{ Type: 'volume', Source: '/mnt/plugin/x', Destination: '/data' }];
+        expect(await update.updateBlocker('web')).toContain('/data');
+        expect(await replace('web')).toMatchObject({ status: 'failed', reason: expect.stringContaining('/data') });
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it('touches nothing when the pulled image is refused', async () => {
+        web();
+        const review = vi.fn(async () => 'too young');
+        expect(await replaceContainer('web', { log, review })).toEqual({ status: 'held', reason: 'too young' });
+        expect(review).toHaveBeenCalledWith(expect.objectContaining({ Id: NEW }));
+        expect(host.changes()).toEqual([PULL]);
+    });
+
+    it('touches nothing when the tag has moved on since the pull', async () => {
+        web();
+        host.image(sha('9'));
+        const review = async () => { host.tags['app:1'] = sha('9'); return null; };
+        expect(await replaceContainer('web', { log, review })).toMatchObject({ status: 'failed', reason: expect.stringContaining('app:1') });
+        expect(host.changes()).toEqual([PULL]);
+    });
+
     it('waits for the steps already queued for the container', async () => {
         web();
         let release;
@@ -195,6 +218,13 @@ describe('the MAC address', () => {
         withNetworks({ front: { MacAddress: shown } }, { network: 'front', ...fields }).ownMac = MAC;
         await replace('web');
         expect(macOf('web', 'front')).toBe(MAC);
+    });
+
+    it('is kept when it was set, although it looks derived from the IP address', async () => {
+        const derived = '02:42:ac:11:00:02';
+        withNetworks({ bridge: { MacAddress: derived, IPAddress: '172.17.0.2' } }).ownMac = derived;
+        await replace('web');
+        expect(macOf('web', 'bridge')).toBe(derived);
     });
 
     it('finds the default network under its real name', async () => {
@@ -825,8 +855,8 @@ describe('containers that must not be stopped', () => {
             expect(host.state()).toEqual({ web: true, dep: true });
         });
 
-    it('refuses a container with the Docker socket when Docker is reached over the network', async () => {
-        web().Mounts = [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock' }];
+    it.each(['/var/run/docker.sock', '/run/other.sock'])('refuses a container with the Docker socket, from %s, when Docker is reached over the network', async (Source) => {
+        web().Mounts = [{ Type: 'bind', Source, Destination: '/var/run/docker.sock' }];
         expect(await update.stopBlocker('web')).toBeNull();
         process.env.DOCKER_HOST = 'tcp://proxy:2375';
         expect(await update.stopBlocker('web')).toContain('Docker');
@@ -847,6 +877,15 @@ describe('replacing()', () => {
         expect([...update.replacing()]).toEqual([]);
     });
 
+    it('is known to a watch that saw an update start and finish', async () => {
+        web();
+        host.add('db', { id: id('b') });
+        const { result, names } = await update.watching(async () => { await replace('web'); return 7; });
+        expect(result).toBe(7);
+        expect([...names]).toEqual(['web']);
+        expect([...(await update.watching(async () => {})).names]).toEqual([]);
+    });
+
     it('is empty again after a failure', async () => {
         web();
         host.crashing.add('web');
@@ -856,66 +895,24 @@ describe('replacing()', () => {
 });
 
 describe('recover without a journal', () => {
-    const leftover = (fields) => host.add('web-dwa-old', { id: id('a'), running: false, ...fields });
-
-    it('removes the old container when the new one runs', async () => {
-        leftover();
-        host.add('web', { id: id('d') });
-        await recover(log);
-        expect(host.changes()).toEqual([DROP]);
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('puts the old container back, without starting it, when the new one does not run', async () => {
-        leftover();
-        host.add('web', { id: id('d'), running: false });
-        await recover(log);
-        expect(host.changes()).toEqual([REMOVE, BACK]);
-        expect(host.find('web').Id).toBe(id('a'));
-        expect(host.state()).toEqual({ web: false });
-    });
-
-    it('puts the old container back when there is no new one', async () => {
-        leftover();
-        await recover(log);
-        expect(host.changes()).toEqual([BACK]);
-    });
-
-    // Docker starts a restart: always container again when it restarts itself
-    it('stops an old container that runs beside the new one before removing it', async () => {
-        leftover({ running: true });
-        host.add('web', { id: id('d') });
-        await recover(log);
-        expect(host.changes()).toEqual([['container', 'stop', 'web-dwa-old'], DROP]);
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('puts the old container back when the new one is in a crash loop', async () => {
-        leftover();
-        host.add('web', { id: id('d') }).State.Restarting = true;
-        await recover(log);
-        expect(host.find('web').Id).toBe(id('a'));
-    });
-
-    it("leaves the agent's own container alone", async () => {
-        leftover({ running: true, labels: { 'org.opencontainers.image.title': 'Dockwatch Agent' } });
-        host.add('web', { id: id('d') });
+    // The journal is written before anything is renamed, so this is not the agent's doing
+    it.each([
+        ['runs', { running: true }], ['is stopped', { running: false }], ['is missing', null], ['is in a crash loop', { looping: true }],
+    ])('reports a container with the suffix and touches nothing when the other %s', async (_, other) => {
+        host.add('web-dwa-old', { id: id('a'), running: false });
+        if (other) host.add('web', { id: id('d'), running: other.running ?? true }).State.Restarting = Boolean(other.looping);
+        const before = structuredClone(host.containers);
         await recover(log);
         expect(host.changes()).toEqual([]);
+        expect(host.containers).toEqual(before);
+        expect(logged()).toContain('web-dwa-old');
     });
 
     it('does nothing on a clean host', async () => {
         web();
         await recover(log);
         expect(host.changes()).toEqual([]);
-    });
-
-    it('carries on past one that fails', async () => {
-        leftover();
-        host.add('db-dwa-old', { id: id('b'), running: false });
-        host.fail = (args) => args[1] === 'rename' && args[2] === 'web-dwa-old' && 'no';
-        await recover(log);
-        expect(host.state()).toEqual({ 'web-dwa-old': false, db: false });
+        expect(log).not.toHaveBeenCalled();
     });
 });
 

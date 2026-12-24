@@ -63,6 +63,29 @@ describe('buildCreatePayload', () => {
         expect(HostConfig.Mounts[0].Source).toBe('two');
     });
 
+    // Docker reports such a volume without its name when it came from a one-part bind
+    it.each([['without a name', undefined], ['with its name', 'f'.repeat(64)]])('names the volume of a one-part bind, reported %s', (_, Name) => {
+        const volume = 'f'.repeat(64);
+        const source = {
+            ...inspect({ HostConfig: { Binds: ['/data/', '/host:/etc'] } }),
+            Mounts: [{ Type: 'volume', Name, Source: `/var/lib/docker/volumes/${volume}/_data`, Destination: '/data' }],
+        };
+        expect(buildCreatePayload(source, {}).payload.HostConfig.Binds).toEqual([`${volume}:/data/`, '/host:/etc']);
+    });
+
+    it('leaves a one-part bind as it is when its volume cannot be told', () => {
+        const source = { ...inspect({ HostConfig: { Binds: ['/data'] } }), Mounts: [{ Type: 'volume', Source: '/mnt/x', Destination: '/data' }] };
+        expect(buildCreatePayload(source, {}).payload.HostConfig.Binds).toEqual(['/data']);
+    });
+
+    it('keeps a MAC address that looks derived only if the user set it', () => {
+        const MacAddress = '02:42:ac:12:00:02';
+        const NetworkSettings = { Networks: { front: { MacAddress, IPAddress: '172.18.0.2' } } };
+        const macWith = (Config) => buildCreatePayload(inspect({ Config, NetworkSettings }), {}).payload.NetworkingConfig.EndpointsConfig.front.MacAddress;
+        expect(macWith({})).toBe('');
+        expect(macWith({ MacAddress })).toBe(MacAddress);
+    });
+
     it('keeps device request options as an object', () => {
         const { payload } = buildCreatePayload(inspect({ HostConfig: { DeviceRequests: [{ Count: -1, Options: [] }] } }), {});
         expect(payload.HostConfig.DeviceRequests[0].Options).toEqual({});

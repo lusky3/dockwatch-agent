@@ -154,11 +154,14 @@ describe('containers left alone', () => {
     });
 
     const duringUpdate = async (...answers) => {
+        const [during, ...later] = answers;
+        const watch = vi.spyOn(update, 'watching').mockImplementation(async (fn) => ({ result: await fn(), names: new Set(during) }));
         const spy = vi.spyOn(update, 'replacing').mockReturnValue(new Set());
-        for (const names of answers) spy.mockReturnValueOnce(new Set(names));
+        for (const names of later) spy.mockReturnValueOnce(new Set(names));
         try {
             return await job();
         } finally {
+            watch.mockRestore();
             spy.mockRestore();
         }
     };
@@ -166,7 +169,7 @@ describe('containers left alone', () => {
 
     it.each([
         ['as the list is read', [['web']]],
-        ['by the time its turn comes', [[], [], ['web']]],
+        ['by the time its turn comes', [[], ['web']]],
     ])('skips one being updated %s, keeping its entry', async (_, answers) => {
         add('web');
         t.fileStore.writeJsonFile('health', { [md5('web')]: earlier });
@@ -195,10 +198,12 @@ describe('a parent with dependents', () => {
     const parent = () => add('vpn');
     const dependent = (name, vpn, fields = {}) => add(name, { status: null, network: `container:${vpn.Id}`, ...fields });
     const updating = async (...names) => {
+        const watch = vi.spyOn(update, 'watching').mockImplementation(async (fn) => ({ result: await fn(), names: new Set(names) }));
         const spy = vi.spyOn(update, 'replacing').mockReturnValue(new Set(names));
         try {
             return await job();
         } finally {
+            watch.mockRestore();
             spy.mockRestore();
         }
     };
@@ -224,6 +229,15 @@ describe('a parent with dependents', () => {
         expect(stored()[md5('vpn')]).toMatchObject({ restart: 0 });
         expect(logged()).toContain('vpn: not restarted, app, which uses its network, is being updated');
         expect(logged()).toContain('app: skipped, it is being updated');
+    });
+
+    it('is not restarted while a container further down its network is being updated', async () => {
+        const vpn = parent();
+        const app = dependent('app', vpn);
+        dependent('side', app);
+        await updating('side');
+        expect(restarts()).toEqual([]);
+        expect(logged()).toContain('vpn: not restarted, side, which uses its network, is being updated');
     });
 
     it('is restarted while an unrelated container is being updated', async () => {

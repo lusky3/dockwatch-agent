@@ -40,7 +40,7 @@ Added as a remote server in Dockwatch, the agent serves:
 > **Warning**
 > From version 2.1 the agent acts on the settings saved on it, starting with the first run after an upgrade. Version 2.0 stored them and did nothing. If a container was set to update, or pruning was switched on, that now happens. Check the settings of the node in Dockwatch before you upgrade. Scheduled commands saved for the node start to run as well. At each start the agent logs what is switched on (`docker logs dockwatch-agent`, lines with `cron-summary`).
 >
-> **Set `TZ` on the agent before you upgrade**, such as `TZ=Europe/Berlin`. Without it every schedule runs in UTC, so a restart meant for the night can come in the middle of the day.
+> **Set `TZ` on the agent before you upgrade**, such as `TZ=Europe/Berlin`. Without it every schedule in the Docker image runs in UTC, so a restart meant for the night can come in the middle of the day.
 
 You set all of this in Dockwatch, on the node's own pages.
 
@@ -55,13 +55,13 @@ You set all of this in Dockwatch, on the node's own pages.
 | `prune` | daily at `autoPruneHour` (12) | Removes unused images, volumes and networks, each only if it is switched on |
 | `backup` | daily at `backupTime` (03:00) | Copies the database and stored files to `/config/backups`. They contain credentials and are readable by the owner only. |
 
-Schedules use the time zone in `TZ`, which is UTC when unset. A run missed while the agent was down is not made up for.
+Schedules use the time zone in `TZ`. When it is unset, that is UTC in the Docker image and the host's time zone in a manual installation. A run missed while the agent was down is not made up for.
 
 To turn a job off, disable its task in Dockwatch. `backup` has no such switch. For a single container, set its updates to ignore, and turn off its scheduled restart and its restart when unhealthy. To see what a job did, read its log in Dockwatch (`crons/<job>`) or the container's output.
 
 ### Updates
 
-The old container is stopped and renamed to `<name>-dwa-old`. It is removed only once the new one has started and stayed up for 5 seconds. If that fails, the old one is put back and started. An update cut short by a restart of the agent is finished or undone at the next start.
+The old container is stopped and renamed to `<name>-dwa-old`. It is removed only once the new one has started and stayed up for 5 seconds. If that fails, the old one is put back and started. An update cut short by a restart of the agent is finished or undone at the next start, going by the record the agent keeps of it. A `<name>-dwa-old` without such a record is only reported, and `<name>` is not updated while it exists.
 
 - **New image defaults apply.** Your own settings are kept: environment, command, labels, ports, networks and volumes, unnamed ones included. What was the same as the old image's default is left to the new image, so a changed command or variable in the new image takes effect. This also means that a setting of yours that equals the old default follows the new one. (Dockwatch itself keeps the old image's values.)
 - **Containers that use another's network** (`network_mode: container:` or `service:`) are recreated with it. If one of them fails, all of them are put back.
@@ -111,7 +111,7 @@ The primary waits `remoteServerTimeout` seconds (20 by default) for each call, t
 
 ## Upgrading from 2.0
 
-The database needs no changes. Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set.
+The database needs no changes. Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set (a manual installation uses the host's time zone).
 
 ## Upgrading from 1.x
 
@@ -207,7 +207,7 @@ volumes:
 | `CONFIG_PATH` | `./config` | Directory for JSON config files |
 | `LOG_PATH` | `./config/logs` | Directory for log files |
 | `DOCKER_HOST` | unset (local socket) | Docker daemon to manage, such as `tcp://socket-proxy:2375` |
-| `TZ` | `UTC` | Time zone of the schedules, such as `Europe/Berlin` |
+| `TZ` | `UTC` in the Docker image, the host's time zone otherwise | Time zone of the schedules, such as `Europe/Berlin` |
 | `DOCKER_CONFIG` | `/config/.docker` in the image | Where registry logins are kept |
 
 Running outside the image needs the `docker` CLI with the Compose plugin and [`regctl`](https://github.com/regclient/regclient) on `PATH`.

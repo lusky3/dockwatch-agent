@@ -95,12 +95,22 @@ describe('refreshDependencies with a previous file', () => {
             expect(await actions.refreshDependencies()).toEqual({});
         });
 
-    it('keeps entries for listed containers that inspect returned no row for', async () => {
+    it('rejects and keeps the file when inspect answers in part', async () => {
+        const file = { vpn: { id: id('a'), containers: ['dep'] } };
+        previous(file);
+        t.docker((args) => (args[0] === 'inspect'
+            ? { code: 1, stdout: lines(container('a', 'vpn')), stderr: 'context deadline exceeded' }
+            : host(container('a', 'vpn'), container('b', 'new', 'container:vpn'))(args)));
+        await expect(actions.refreshDependencies()).rejects.toThrow('deadline');
+        expect(t.fileStore.readJsonFile('dependency')).toEqual(file);
+    });
+
+    it('keeps entries for listed containers that have gone before the inspect', async () => {
         previous({ vpn: { id: id('a'), containers: ['dep'] } });
         const all = [container('a', 'vpn'), container('b', 'dep', 'container:vpn'),
             container('c', 'seen', `container:${id('a')}`)];
         t.docker((args) => (args[0] === 'inspect'
-            ? { code: 1, stdout: lines(all[2]), stderr: 'context deadline exceeded' }
+            ? { code: 1, stdout: lines(all[2]), stderr: 'Error: No such object: aaa' }
             : host(...all)(args)));
         expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('a'), containers: ['dep', 'seen'] } });
     });
@@ -168,6 +178,35 @@ describe('restartWithDependencies', () => {
         t.docker(host(...VPN));
         await actions.restartWithDependencies('vpn');
         expect(changes()).toEqual(['restart vpn', 'restart by-id', 'restart by-name']);
+    });
+
+    describe('with a chain of dependents', () => {
+        // vpn <- app <- side, and vpn <- web
+        const CHAIN = [container('a', 'vpn'), container('b', 'app', 'container:vpn'), container('c', 'side', `container:${id('b')}`), container('d', 'web', 'container:vpn')];
+
+        it('restarts all of them, each after the one it is attached to', async () => {
+            t.docker(host(...CHAIN));
+            expect((await actions.restartWithDependencies('vpn')).map((r) => [r.name, r.ok])).toEqual([['vpn', true], ['app', true], ['web', true], ['side', true]]);
+            expect(changes()).toEqual(['restart vpn', 'restart app', 'restart web', 'restart side']);
+        });
+
+        it('leaves only the branch of a failed one alone', async () => {
+            t.docker((args) => {
+                if (['restart', 'start'].includes(args[1]) && args.at(-1) === 'app') return { code: 1, stderr: 'no' };
+                return host(...CHAIN)(args);
+            });
+            const results = await actions.restartWithDependencies('vpn');
+            expect(results.map((r) => [r.name, r.ok])).toEqual([['vpn', true], ['app', false], ['web', true], ['side', false]]);
+            expect(results[3].error).toContain('app');
+            expect(changes()).not.toContain('restart side');
+        });
+
+        it('leaves the branch of one that does not stay up alone', async () => {
+            const loop = { ...CHAIN[1], State: { Running: true, Restarting: true } };
+            t.docker(host(CHAIN[0], loop, ...CHAIN.slice(2)));
+            await actions.restartWithDependencies('vpn');
+            expect(changes()).toEqual(['restart vpn', 'restart app', 'restart web']);
+        });
     });
 
     it('restarts a container without dependents alone', async () => {

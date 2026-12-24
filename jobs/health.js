@@ -23,13 +23,22 @@ async function inspectNow(name) {
     return row?.Name === `/${name}` ? row : null;
 }
 
+/** Whether a network mode leads to the container, also through others. */
+async function usesNetworkOf(mode, name, id) {
+    const ref = /^container:(.+)/.exec(mode ?? '')?.[1];
+    if (!ref) return false;
+    if (ref === id || ref === name) return true;
+    const [parent] = JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }));
+    return usesNetworkOf(parent?.HostConfig?.NetworkMode, name, id);
+}
+
 /** A container being updated that uses the network of `name`, if there is one. */
 async function updatingDependent(name, id) {
     for (const other of update.replacing()) {
         // Mid-update it is under its own name, the one it was set aside under, or both
         for (const candidate of [other, `${other}${update.SUFFIX}`]) {
             const mode = (await inspectNow(candidate))?.HostConfig?.NetworkMode;
-            if (mode === `container:${id}` || mode === `container:${name}`) return other;
+            if (await usesNetworkOf(mode, name, id)) return other;
         }
     }
     return null;
@@ -108,11 +117,8 @@ async function handle(name, listed, { settings, log }) {
 }
 
 async function run({ settings, log }) {
-    // An update can start or end while the list is read, so its names are asked for on both sides
-    const before = update.replacing();
     // Rejects rather than answer in part, so that no entry is dropped for a container that was not seen
-    const listed = await getExpandedProcessList({ strict: true });
-    const busy = new Set([...before, ...update.replacing()]);
+    const { result: listed, names: busy } = await update.watching(() => getExpandedProcessList({ strict: true }));
     // As upstream: an empty list leaves the file as it is
     if (!listed.length) {
         log('no containers listed, health not checked');

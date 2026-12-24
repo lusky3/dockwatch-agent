@@ -20,9 +20,9 @@ function isSelf(inspect) {
 }
 
 // Reached over the network, Docker may be behind a proxy container, and that
-// container has the socket
+// container has the socket. On the host its file can have any name.
 const isDockerProxy = (inspect) => /^(tcp|https?):/.test(process.env.DOCKER_HOST ?? '')
-    && (inspect.Mounts || []).some((mount) => mount.Source?.endsWith('/docker.sock'));
+    && (inspect.Mounts || []).some((mount) => [mount.Source, mount.Destination].some((file) => file?.endsWith('/docker.sock')));
 
 /** Why a job must not stop this container, or null. No setting overrides this. */
 function protectedReason(inspect) {

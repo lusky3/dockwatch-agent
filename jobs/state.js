@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const getDb = require('../utils/database');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
+const { truthy } = require('../middleware/params');
 const { getExpandedProcessList } = require('../utils/processList');
 const { getContainerRow } = require('../utils/settings');
 const update = require('./update');
@@ -12,10 +13,24 @@ const isVisible = (container) => !String(container.Names).endsWith(update.SUFFIX
 
 const percent = (value) => Number.parseFloat(value) || 0;
 
-/** Adds rows for the names that have none. */
-function addRows(names, settings, log) {
+const reported = new Set();
+
+/**
+ * Adds rows for the names that have none. Those in `known` have been here
+ * without one, as 2.0 let a primary store the list alone. (Upstream leaves them
+ * without.) They get no row that would have them updated: they never were, so
+ * someone has to choose that.
+ */
+function addRows(names, known, settings, log) {
     const insert = getDb().prepare('INSERT OR IGNORE INTO containers (hash, updates, frequency) VALUES (?, ?, ?)');
     for (const name of names) {
+        if (known.has(name) && Number(settings.updates) === 1) {
+            if (!getContainerRow(name) && !reported.has(name)) {
+                reported.add(name);
+                log(`${name} has no settings, so it is not checked for updates: choose them for it in Dockwatch`);
+            }
+            continue;
+        }
         const hash = crypto.createHash('md5').update(name).digest('hex');
         const { changes } = insert.run(hash, settings.updates || 3, settings.updatesFrequency || '0 2 * * *');
         if (changes) log(`added settings for ${name}`);
@@ -53,7 +68,7 @@ function highUsage(current, settings, muted) {
 }
 
 function notificationsFor(previous, current, busy, settings) {
-    const muted = (name) => busy.has(name) || Boolean(getContainerRow(name)?.disableNotifications);
+    const muted = (name) => busy.has(name) || truthy(getContainerRow(name)?.disableNotifications);
     const { added, removed, stateChange } = stateChanges(previous, current, muted);
     const { cpu, mem } = highUsage(current, settings, muted);
     return [
@@ -70,11 +85,9 @@ async function run({ settings, log }) {
     const stored = readJsonFile('state');
     const previous = (Array.isArray(stored) ? stored : []).filter((c) => c?.Names && isVisible(c));
 
-    // An update can start or end while the list is read, so its names are asked for on both sides
-    const before = update.replacing();
     // Fresh, and rejects rather than answer in part, so nothing below sees a partial host
-    const listed = (await getExpandedProcessList({ strict: true })).filter(isVisible);
-    const busy = new Set([...before, ...update.replacing()]);
+    const { result, names: busy } = await update.watching(() => getExpandedProcessList({ strict: true }));
+    const listed = result.filter(isVisible);
     // As upstream: an empty list neither replaces the file nor reports removals
     if (!listed.length) {
         log('no containers listed, state not updated');
@@ -85,7 +98,7 @@ async function run({ settings, log }) {
     const current = [...listed.filter((c) => !busy.has(c.Names)), ...previous.filter((c) => busy.has(c.Names))];
 
     const known = new Set(previous.map((c) => c.Names));
-    addRows(current.map((c) => c.Names).filter((name) => !known.has(name)), settings, log);
+    addRows(current.map((c) => c.Names), known, settings, log);
     // Nothing to compare with on the first run
     const notifications = previous.length ? notificationsFor(previous, current, busy, settings) : [];
 

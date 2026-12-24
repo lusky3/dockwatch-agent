@@ -39,6 +39,8 @@ describe('container row cleanup', () => {
         .prepare('INSERT INTO containers (hash, lastUpdateCronTime) VALUES (?, ?)')
         .run(md5(name), daysAgo === null ? 0 : Math.floor((now.getTime() - daysAgo * DAY) / 1000)).lastInsertRowid;
     const present = (...names) => t.fileStore.writeJsonFile('state', names.map((Names) => ({ Names })));
+    const running = (...names) => t.docker((args) => (args[0] === 'ps' ? { stdout: names.map((name) => `${name}\n`).join('') } : {}));
+    beforeEach(() => running('web'));
     const links = () => t.getDb().prepare('SELECT container_id FROM group_container_links').all().map((l) => l.container_id);
     const link = (containerId) => {
         const group = t.getDb().prepare("INSERT INTO groups_ (name) VALUES ('g')").run().lastInsertRowid;
@@ -55,6 +57,23 @@ describe('container row cleanup', () => {
         expect(getContainerRow('web')).toBeDefined();
         expect(links()).toEqual([kept]);
         expect(logged()).toContain(md5('gone'));
+    });
+
+    // The stored list can be from before it came back
+    it.each(['gone', 'gone,other/alias', 'gone-dwa-old'])('keeps the row of a container that Docker lists as %s', async (listed) => {
+        present('web');
+        running('web', listed);
+        addRow('gone', 15);
+        await job({ now: midnight });
+        expect(getContainerRow('gone')).toBeDefined();
+    });
+
+    it.each([['cannot say', { code: 1, stdout: 'web\n', stderr: 'Cannot connect' }], ['lists none', { stdout: '' }]])('removes nothing when Docker %s', async (_, answer) => {
+        present('web');
+        t.docker(() => answer);
+        addRow('gone', 15);
+        await job({ now: midnight });
+        expect(getContainerRow('gone')).toBeDefined();
     });
 
     it('removes up to 00:05', async () => {
@@ -113,6 +132,13 @@ describe('usage metrics', () => {
         expect(getUsageMetrics().netIO).toBe('+1000 B over last day');
     });
 
+    it('records a network counter of zero, and still drops old entries', async () => {
+        host('0B / 0B');
+        stored([entry(86_401, 1), entry(600, 2)], [entry(600, 500)]);
+        await job({ usageMetricsRetention: '1' });
+        expect(history()).toEqual({ disk: [entry(600, 2), entry(0, 3_000_000)], netIO: [entry(0, 0)] });
+    });
+
     it('records once an hour, on the first run of the hour', async () => {
         host();
         await job({ usageMetricsRetention: '1', now: new Date(2026, 0, 15, 12, 10) });
@@ -150,8 +176,8 @@ describe('usage metrics', () => {
         expect(fs.existsSync(path.join(t.dir, 'metrics.json'))).toBe(false);
     });
 
-    it('writes nothing when a total is zero', async () => {
-        host('0B / 0B');
+    it.each([['sizes', { stats: { NetIO: '1kB / 1kB' } }], ['stats', { size: '2MB' }]])('writes nothing when the state has no %s', async (_, fields) => {
+        t.fileStore.writeJsonFile('state', [{ Names: 'web', State: 'running', Networks: 'bridge', ...fields }]);
         await job({ usageMetricsRetention: '1' });
         expect(fs.existsSync(path.join(t.dir, 'metrics.json'))).toBe(false);
     });

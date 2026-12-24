@@ -130,6 +130,12 @@ describe('checking for updates', () => {
         expect(replaced('silent')).toBe(true);
     });
 
+    it.each(['0', 'false'])('reads %j as off', async (off) => {
+        outdated('web', {}, { updates: 2, disableNotifications: off, autoRestart: off });
+        expect((await run()).notifications).toHaveLength(1);
+        expect(host.changes()).toEqual([]);
+    });
+
     it('updates every container of an updated image, asking the registry once', async () => {
         outdated('one', { image: 'app:1' });
         outdated('two', { image: 'app:1', char: 'b' });
@@ -205,6 +211,29 @@ describe('an automatic update that is only reported', () => {
         answers['web:1'].days = 7;
         await run();
         expect(replaced('web')).toBe(true);
+    });
+
+    describe('when the tag moved on between the check and the pull', () => {
+        const LATER = sha('3');
+        const moved = (days) => {
+            outdated('web', {}, { minAge: 7 });
+            host.image(LATER, { RepoDigests: [`app@${sha('c')}`], ...(days !== undefined && { Created: new Date(Date.now() - days * 86_400_000 - 1000).toISOString() }) });
+            host.remote['web:1'] = LATER;
+        };
+
+        it.each([['too young', 2, 2], ['of unknown age', undefined, 0]])('to an image %s', async (_, days, age) => {
+            moved(days);
+            expect(await run()).toEqual({ notifications: [available({ container: 'web', minAge: 7, age })] });
+            expect(replaced('web')).toBe(false);
+            expect(host.changes()).toEqual([['image', 'pull', 'web:1']]);
+        });
+
+        it('is applied if that one is old enough, and its own digest recorded', async () => {
+            moved(8);
+            const { notifications } = await run();
+            expect(notifications[0].payload.updated[0].post.digest).toBe('c'.repeat(64));
+            expect(pullFile()[md5('web')]).toMatchObject({ regctlDigest: sha('c'), imageDigest: sha('c') });
+        });
     });
 
     it('when a minimum age is set and the age is not known', async () => {

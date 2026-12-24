@@ -4,7 +4,9 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const getDb = require('../utils/database');
+const { SUFFIX } = require('../utils/containerActions');
 const { getOverviewStats } = require('../utils/containerStats');
+const { runStrict } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile, CONFIG_DIR } = require('../utils/fileStore');
 const { trimLogs } = require('../utils/logger');
 const { whole } = require('../utils/schedule');
@@ -30,18 +32,31 @@ function storedContainers() {
     return (Array.isArray(state) ? state : []).filter((c) => c?.Names);
 }
 
+/** The names of the containers here now. Rejects if Docker cannot be asked. */
+async function liveNames() {
+    const names = (await runStrict(['ps', '--all', '--format', '{{.Names}}'])).split(/[\n,]/).filter(Boolean);
+    // One set aside by an update is still there under its real name
+    return names.map((name) => (name.endsWith(SUFFIX) ? name.slice(0, -SUFFIX.length) : name));
+}
+
 /** Just after midnight, drops the rows of containers gone for two weeks. */
-function removeGoneContainers({ now, log }) {
+async function removeGoneContainers({ now, log }) {
     if (now.getHours() !== 0 || now.getMinutes() > 5) return;
     const present = new Set(storedContainers().map((c) => md5(c.Names)));
     // An empty list says nothing about what is gone
     if (!present.size) return;
 
     const cutoff = now.getTime() / 1000 - UNSEEN_DAYS * DAY_SECONDS;
+    const unseen = getContainerRows().filter(({ hash, lastUpdateCronTime: seen }) => !present.has(hash) && seen > 0 && seen < cutoff);
+    if (!unseen.length) return;
+    // The stored list can be from before one came back
+    const live = new Set((await liveNames()).map(md5));
+    if (!live.size) return;
+
     // Group links go with the row
     const remove = getDb().prepare('DELETE FROM containers WHERE id = ?');
-    for (const { id, hash, lastUpdateCronTime: seen } of getContainerRows()) {
-        if (present.has(hash) || !(seen > 0 && seen < cutoff)) continue;
+    for (const { id, hash } of unseen) {
+        if (live.has(hash)) continue;
         remove.run(id);
         log(`removed settings of container ${hash}`);
     }
@@ -52,9 +67,10 @@ async function recordUsage({ now, settings, log }) {
     // Hourly, as upstream: the job runs every ten minutes
     if (!retention || now.getMinutes() >= 10) return;
 
-    const { usage } = await getOverviewStats(storedContainers());
-    // Nothing worth a point, such as before the first state run
-    if (!usage.disk || !usage.netIO) return;
+    const containers = storedContainers();
+    const { usage } = await getOverviewStats(containers);
+    // Not measured, such as before the first state run. A counter of zero is a measurement.
+    if (!usage.disk || !containers.some(({ stats }) => stats?.NetIO)) return;
 
     const timestamp = Math.floor(now.getTime() / 1000);
     const oldest = retention in RETENTION_DAYS ? timestamp - RETENTION_DAYS[retention] * DAY_SECONDS : -Infinity;

@@ -1,4 +1,6 @@
 import { createRequire } from 'module';
+import fs from 'node:fs';
+import path from 'node:path';
 import { loadApp, lines } from '../helpers/app.mjs';
 import { fakeHost, id, sha } from '../helpers/host.mjs';
 
@@ -185,6 +187,7 @@ describe('mutual exclusion with updates', () => {
     it('holds back recovery until the prune is done', async () => {
         updatable();
         host.add('db-dwa-old', { id: id('3'), running: false });
+        fs.writeFileSync(path.join(t.dir, 'update-journal.json'), JSON.stringify({ db: { committed: false, containers: [{ name: 'db', id: id('3'), wasRunning: false }] } }));
         const release = hold();
         const recovering = update.recover(() => {});
         await settle();

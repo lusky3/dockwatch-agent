@@ -34,7 +34,7 @@ function activitySummary(names = storedNames()) {
     return [
         `Set to update automatically: ${those((row) => Number(row.updates) === 1)}`,
         ...(Number(settings.updates) === 1 ? ['New containers will be updated automatically'] : []),
-        `Set to restart on a schedule: ${those((row) => Boolean(row.autoRestart))}`,
+        `Set to restart on a schedule: ${those((row) => truthy(row.autoRestart))}`,
         `Set to restart when unhealthy: ${those((row) => truthy(row.restartUnhealthy))}`,
         `Scheduled commands: ${orNone(scheduledCommands().map(({ command, container, cron }) => `${command}${container ? ` ${container}` : ''} (${cron})`))}`,
         `Pruned: ${orNone(Object.keys(PRUNES).filter((key) => truthy(settings[key])).map((key) => PRUNES[key]))}`,

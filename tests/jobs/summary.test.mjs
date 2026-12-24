@@ -44,6 +44,13 @@ describe('activitySummary', () => {
         expect(activitySummary()).toEqual(expect.arrayContaining(['Pruned: images, unnamed volumes', 'Tasks turned off: pulls']));
     });
 
+    it.each(['0', 'false'])('reads %j as off', (off) => {
+        t.fileStore.writeJsonFile('state', [{ Names: 'web' }]);
+        row('web', { autoRestart: off });
+        setting('taskPullsDisabled', off);
+        expect(activitySummary()).toEqual(expect.arrayContaining(['Set to restart on a schedule: none', 'Tasks turned off: none']));
+    });
+
     it('says so when nothing will act', () => {
         expect(activitySummary()).toEqual([
             'Set to update automatically: none', 'Set to restart on a schedule: none', 'Set to restart when unhealthy: none',

@@ -107,7 +107,7 @@ async function refreshDependencies() {
             // Legacy links add `other/alias` names
             return { id, name: names.split(',').find((n) => !n.includes('/')) };
         });
-    const rows = listed.length ? JSON.parse(await runJson(['inspect', ...listed.map((c) => c.id)])) : [];
+    const rows = listed.length ? JSON.parse(await runJson(['inspect', ...listed.map((c) => c.id)], { strict: true })) : [];
     const rowById = new Map(rows.map((row) => [row.Id, row]));
     const previous = previousParents();
 
@@ -197,8 +197,8 @@ async function restart(name) {
 
 /**
  * Restarts a container, then those using its network, carrying on past failures.
- * They stay as they are if the container itself fails or does not stay up: stopped,
- * they could not join it again.
+ * Each stays as it is if the one it is attached to fails or does not stay up:
+ * stopped, it could not join that again.
  * Queues each, so do not call it from inOrder(). Holds prunes off, which would
  * take the network of a container that is stopped for a moment. The wait for one can
  * take minutes: what is stopped in that time stays so.
@@ -208,13 +208,28 @@ async function restart(name) {
  *   `skipped` if it was left alone. If that is the container itself, it is the only result.
  */
 async function restartWithDependencies(name, recheck = async () => null) {
-    const names = [assertRef(name), ...dependentsIn(await refreshDependencies(), name)];
+    const names = [assertRef(name), ...attachedTo(await refreshDependencies(), name).keys()];
     const wasRunning = new Set();
     for (const target of names) if ((await look(target))?.State?.Running) wasRunning.add(target);
     return whileUpdating(() => restartAll(name, wasRunning, recheck));
 }
 
 const dependentsIn = (dependencies, name) => (dependencies[name]?.containers || []).filter((dependent) => !isAside(dependent));
+
+/** Everything on the network of `name`, also through another: what each is attached to, by its name. Parents come first. */
+function attachedTo(dependencies, name) {
+    const parentOf = new Map();
+    const names = new Set([name]);
+    // A set also visits what is added on the way
+    for (const parent of names) {
+        for (const dependent of dependentsIn(dependencies, parent)) {
+            if (names.has(dependent)) continue;
+            names.add(dependent);
+            parentOf.set(dependent, parent);
+        }
+    }
+    return parentOf;
+}
 
 async function restartAll(name, wasRunning, recheck) {
     const attempt = (target, check) => inOrder(target, async () => {
@@ -230,17 +245,25 @@ async function restartAll(name, wasRunning, recheck) {
     try {
         const first = await attempt(name, recheck);
         results.push(first);
-        const dependents = dependentsIn(dependencies, name);
-        if (first.skipped || !dependents.length) return results;
+        if (first.skipped) return results;
 
-        let reason = first.error && `not restarted, because ${name} was not`;
-        if (!reason) {
+        const parentOf = attachedTo(dependencies, name);
+        const parents = new Set(parentOf.values());
+        /** Why those attached to a container must be left alone, by its name. */
+        const reasons = new Map();
+        const settle = async (result) => {
+            if (!parents.has(result.name)) return;
+            if (!result.ok) return reasons.set(result.name, `not restarted, because ${result.name} was not`);
             // A crash loop looks up right after a start
             await pause();
-            if (!isUp(await look(name))) reason = `not restarted, because ${name} is not up`;
-        }
-        for (const target of dependents) {
-            results.push(reason ? { name: target, ok: false, error: reason } : await attempt(target));
+            if (!isUp(await look(result.name))) reasons.set(result.name, `not restarted, because ${result.name} is not up`);
+        };
+        await settle(first);
+        for (const [target, parent] of parentOf) {
+            const reason = reasons.get(parent);
+            const result = reason ? { name: target, ok: false, error: reason } : await attempt(target);
+            results.push(result);
+            await settle(result);
         }
     } finally {
         clearCache();

@@ -139,6 +139,38 @@ describe("the agent's own container", () => {
         expect(logged()).toContain("not run: it can stop this agent's own container");
     });
 
+    describe('and a compose command without a service', () => {
+        /** The host, whose compose files are of the given project. */
+        const project = (name) => t.docker((args) => {
+            if (args[0] === 'compose' && args.includes('config')) return name ? { stdout: JSON.stringify({ name }) } : { code: 1, stderr: 'no such file' };
+            if (args[0] === 'ps') return { stdout: `${SELF.Id}\n` };
+            return args[1] === 'inspect' ? { stdout: lines(SELF) } : {};
+        });
+        const compose = async (container, parameters) => {
+            await job({ a: command({ command: 'docker/compose/command', container, parameters }) });
+            return ran().filter((a) => !a.includes('config')).length;
+        };
+
+        it.each([
+            ['down', '-f /c.yml -p tools'], ['stop', '--project-name=tools'], ['restart', '-ptools'], ['kill', '-p "tools"'], ['up', '-p tools'],
+            ['--remove-orphans', '-p tools down'], ['10', '-p tools stop -t'], ['--force', '-p tools rm -s'], ['down', '--some-new-flag x -p shop'],
+        ])('is not touched by %s after %s', async (container, parameters) => {
+            project('tools');
+            expect(await compose(container, parameters)).toBe(0);
+        });
+
+        it.each([['tools', 0], [null, 0], ['shop', 1]])('goes by the project of the file, here %s', async (name, count) => {
+            project(name);
+            expect(await compose('down', '-f /c.yml --profile all')).toBe(count);
+            expect(t.args()).toContainEqual(['compose', '-f', '/c.yml', '--profile', 'all', 'config', '--format', 'json']);
+        });
+
+        it.each([['down', '-p shop'], ['ps', '-p tools'], ['pull', '-p tools'], ['web', '-p tools up -d'], ['web', '-p tools stop -t 10'], ['web', '-p tools rm -fs']])('does not hold back %s after %s', async (container, parameters) => {
+            project('tools');
+            expect(await compose(container, parameters)).toBe(1);
+        });
+    });
+
     describe('in a project with others', () => {
         // agent -> proxy -> db, and ui -> api -> agent
         const service = (name, char, needs, project = 'tools') => ({ Id: char.repeat(64), Name: `/${project}-${name}-1`, Config: { Labels: {

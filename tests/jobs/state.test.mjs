@@ -112,8 +112,25 @@ describe('container rows', () => {
         t.docker(host(container('web'), container('new')));
         await job();
         expect(getContainerRow('new')).toMatchObject({ updates: 2, frequency: '0 2 * * *' });
-        expect(getContainerRows()).toHaveLength(1);
         expect(log).toHaveBeenCalledWith(expect.stringContaining('new'));
+    });
+
+    it.each(['2', '3', ''])('adds a row for a known name that has none, with the default %j', async (updates) => {
+        previous(container('web'));
+        t.docker(host(container('web')));
+        expect(await job({ updates })).toEqual({ notifications: [] });
+        expect(getContainerRow('web')).toMatchObject({ updates: Number(updates) || 3, frequency: '0 2 * * *', autoRestart: 0, restartUnhealthy: 0 });
+    });
+
+    // It has been here without being updated, and that must not start by itself
+    it('gives a known name no row that would have it updated, and says so once', async () => {
+        previous(container('web'));
+        t.docker(host(container('web'), container('new')));
+        await job({ updates: '1' });
+        await job({ updates: '1' });
+        expect(getContainerRow('web')).toBeUndefined();
+        expect(getContainerRow('new')).toMatchObject({ updates: 1 });
+        expect(log.mock.calls.flat().filter((line) => line.includes('web has no settings'))).toHaveLength(1);
     });
 
     it('falls back to check-only daily when the settings are blank', async () => {
@@ -154,6 +171,13 @@ describe('state notifications', () => {
     });
 });
 
+it.each(['0', 'false'])('reads disableNotifications %j as off', async (disableNotifications) => {
+    addRow('web', { disableNotifications });
+    previous(container('web'));
+    t.docker(host(container('web', 'exited')));
+    expect((await job()).notifications).toHaveLength(1);
+});
+
 describe('usage notifications', () => {
     const busy = () => {
         previous(container('web'), container('idle'));
@@ -188,7 +212,8 @@ describe('a container set aside by an update', () => {
         previous(container('web'), container('old-dwa-old'));
         t.docker(host(container('web'), container('web-dwa-old', 'exited', { CPUPerc: '99.00%' })));
         expect(await job({ cpuThreshold: '10' })).toEqual({ notifications: [] });
-        expect(getContainerRows()).toEqual([]);
+        expect(getContainerRow('web-dwa-old')).toBeUndefined();
+        expect(getContainerRow('old-dwa-old')).toBeUndefined();
         expect(t.fileStore.readJsonFile('state').map((c) => c.Names)).toEqual(['web']);
     });
 });
@@ -196,7 +221,7 @@ describe('a container set aside by an update', () => {
 describe('a container being replaced', () => {
     const inspectsWhile = (name, responder) => async () => {
         const update = require('../../jobs/update.js');
-        const spy = vi.spyOn(update, 'replacing').mockReturnValueOnce(new Set([name])).mockReturnValue(new Set());
+        const spy = vi.spyOn(update, 'watching').mockImplementation(async (fn) => ({ result: await fn(), names: new Set([name]) }));
         t.docker(responder);
         try {
             return await job({ cpuThreshold: '10' });

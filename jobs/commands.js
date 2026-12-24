@@ -2,7 +2,7 @@
 // are due and are for this server, each through the API handler of its command.
 // No other command can be run.
 const docker = require('../controllers/docker');
-const { runJson } = require('../utils/dockerCli');
+const { runJson, runStrict } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
 const { whileUpdating } = require('../utils/pruneLock');
 const { isSelf } = require('../utils/safety');
@@ -85,6 +85,58 @@ function composeReaches(inspect, all, { container, parameters }) {
     return flag < 0 || words[flag + 1] === project;
 }
 
+// Compose's own options, which come before its command
+const GLOBAL_VALUES = ['-f', '--file', '-p', '--project-name', '--profile', '--env-file', '--project-directory', '--ansi', '--parallel', '--progress'];
+const GLOBAL_SWITCHES = ['--all-resources', '--compatibility', '--dry-run', '--verbose'];
+// These stop no container, whatever they are given
+const HARMLESS = ['attach', 'build', 'config', 'cp', 'events', 'exec', 'images', 'logs', 'ls', 'port', 'ps', 'pull', 'push', 'start', 'stats', 'top', 'unpause', 'version', 'volumes'];
+// The word after any other option may be its value, and not a service
+const SWITCHES = ['--', '-d', '--detach', '--build', '--no-build', '--force-recreate', '--no-recreate', '--always-recreate-deps', '--no-deps',
+    '--no-start', '--quiet-pull', '--remove-orphans', '--wait', '--force', '--stop', '-V', '--renew-anon-volumes'];
+const isSwitch = (command, word) => SWITCHES.includes(word) || word.includes('=') || (command === 'rm' && /^-[fs]+$/.test(word));
+
+/** The parts of a compose command line, or null if it has an option not known here. */
+function parseCompose(args) {
+    const globals = [];
+    let project;
+    let i = 0;
+    for (; args[i]?.startsWith('-'); i += 1) {
+        const [, flag, inline] = /^(--[^=]+|-.)=?(.*)$/s.exec(args[i]) ?? [];
+        if (GLOBAL_SWITCHES.includes(flag)) {
+            globals.push(args[i]);
+            continue;
+        }
+        if (!GLOBAL_VALUES.includes(flag)) return null;
+        const value = inline || args[i += 1];
+        globals.push(flag, value);
+        if (flag === '-p' || flag === '--project-name') project = value;
+    }
+    const [command, ...rest] = args.slice(i);
+    const services = rest.filter((word, n) => !word.startsWith('-') && (n === 0 || !rest[n - 1].startsWith('-') || isSwitch(command, rest[n - 1])));
+    return { globals, project, command, services };
+}
+
+/** The project a compose command is for, as Compose sees it, or undefined if that cannot be told. */
+async function projectOf({ globals, project }) {
+    if (project) return project;
+    try {
+        return JSON.parse(await runStrict(['compose', ...globals, 'config', '--format', 'json'])).name;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Whether a compose command that names no service, and so is for all of a project, could stop this container. */
+async function composeReachesProject(inspect, { container, parameters }) {
+    const own = composeLabel(inspect, 'project');
+    if (!own) return false;
+    const parsed = parseCompose([...docker.split(parameters), container]);
+    if (!parsed) return true;
+    if (HARMLESS.includes(parsed.command) || parsed.services.length) return false;
+    const project = await projectOf(parsed);
+    return !project || project === own;
+}
+
 /** Inspect data, or undefined if there is no such container. */
 const inspectTarget = async (container) => JSON.parse(await runJson(['container', 'inspect', container], { strict: true }))[0];
 
@@ -99,8 +151,10 @@ async function selfBlocker(entry) {
     }
     if (command !== 'docker/compose/command') return null;
     const all = await listAll();
-    const reached = all.some((inspect) => isSelf(inspect) && composeReaches(inspect, all, entry));
-    return reached ? "it can stop this agent's own container" : null;
+    for (const inspect of all.filter(isSelf)) {
+        if (composeReaches(inspect, all, entry) || await composeReachesProject(inspect, entry)) return "it can stop this agent's own container";
+    }
+    return null;
 }
 
 const reported = new Set();

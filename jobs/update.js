@@ -13,6 +13,7 @@ const path = require('node:path');
 const {
     SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp,
 } = require('../utils/containerActions');
+const { unknownVolume } = require('../utils/createPayload');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
@@ -112,7 +113,7 @@ function readJournal() {
     try {
         stored = JSON.parse(fs.readFileSync(JOURNAL, 'utf8'));
     } catch {
-        // None, or not readable: recover() then goes by the names alone
+        // None, or not readable: recover() then only reports what has been set aside
     }
     return Object.fromEntries(Object.entries(stored ?? {}).filter(([, group]) => isGroup(group)));
 }
@@ -143,10 +144,24 @@ const active = new Set();
 /** The names being replaced now, which come and go in Docker's list. */
 const replacing = () => new Set(active);
 
+const watches = new Set();
+/** Runs fn. Resolves its result and the names replaced at any time meanwhile, also if that started and ended. */
+async function watching(fn) {
+    const names = replacing();
+    watches.add(names);
+    try {
+        return { result: await fn(), names };
+    } finally {
+        watches.delete(names);
+    }
+}
 
 /** Runs fn with the names marked as being replaced. */
 async function whileReplacing(names, fn) {
-    for (const name of names) active.add(name);
+    for (const name of names) {
+        active.add(name);
+        for (const watch of watches) watch.add(name);
+    }
     try {
         return await fn();
     } finally {
@@ -224,6 +239,21 @@ const inspectGroupOf = async (name) => inspectGroup(groupOf(name, await refreshD
 /** Why a job must not stop `name` and the containers on its network, or null. */
 const stopBlocker = async (name) => (await inspectGroupOf(name)).blocker;
 
+/** Whole days since an image was made, or null if it does not say. */
+function ageOf(image) {
+    const created = Date.parse(image.Created);
+    return Number.isNaN(created) ? null : Math.floor((Date.now() - created) / DAY_MS);
+}
+
+/** A volume a new container would not get, or null. */
+function volumeHold(rows) {
+    for (const row of rows) {
+        const target = unknownVolume(row);
+        if (target) return `the volume ${row.Name.slice(1)} has at ${target} cannot be named, and the new container would get an empty one`;
+    }
+    return null;
+}
+
 /**
  * Why a dependent must not be recreated, or null. That takes the image its tag
  * means now, which may be one its own settings would not have let it have.
@@ -235,10 +265,8 @@ async function dependentHold(row) {
     if (!tagged) return `the image ${image} of ${name} is not here`;
     if (tagged.Id === row.Image) return null;
     const settings = getContainerRow(name);
-    const created = Date.parse(tagged.Created);
-    const age = Number.isNaN(created) ? null : Math.floor((Date.now() - created) / DAY_MS);
     const hold = Number(settings?.updates) === 1
-        ? updateHold({ image, age, minAge: settings.minAge, settings: getSettings() })
+        ? updateHold({ image, age: ageOf(tagged), minAge: settings.minAge, settings: getSettings() })
         : 'it is not set to update';
     return hold && `${name} would move to a newer ${image}: ${hold}`;
 }
@@ -251,10 +279,10 @@ async function firstHold(dependents) {
     return null;
 }
 
-/** Why `name` must not be updated, or null: what stopBlocker() finds, or a dependent that must keep its image. */
+/** Why `name` must not be updated, or null: what stopBlocker() finds, a volume that would be lost, or a dependent that must keep its image. */
 async function updateBlocker(name) {
     const { rows, blocker } = await inspectGroupOf(name);
-    return blocker ?? firstHold(rows.slice(1));
+    return blocker ?? volumeHold(rows) ?? firstHold(rows.slice(1));
 }
 
 // --- Undo and finish. Both look at what is there first, so they can be run again after a kill. ---
@@ -408,10 +436,13 @@ function refuseUnfinished(name) {
 }
 
 /** The checks that need the group's turn, and its journal entry. Nothing has been changed until this resolves. */
-async function prepare(names, before, beforeImage) {
+async function prepare(names, before, beforeImage, pulled) {
     const { rows, blocker } = await inspectGroup(names);
     if (rows[0].Id !== before.Id) throw new Error('the container was recreated during the pull');
-    const hold = blocker ?? await firstHold(rows.slice(1));
+    // The create goes by the tag
+    const ref = before.Config.Image;
+    if ((await inspect('image', ref))?.Id !== pulled.Id) throw new Error(`${ref} has changed since the pull`);
+    const hold = blocker ?? volumeHold(rows) ?? await firstHold(rows.slice(1));
     if (hold) throw new Error(hold);
     const images = [beforeImage, ...await Promise.all(rows.slice(1).map((row) => needImage(row.Image, row.Name.slice(1))))];
     const sources = await Promise.all(rows.map((row, i) => withOwnMac(withoutImageDefaults(row, images[i]))));
@@ -437,8 +468,8 @@ async function undo(parent, containers, error, log) {
 }
 
 /** Swaps every container of the group. Resolves why it failed, or null. */
-async function replaceGroup(names, before, beforeImage, dependencies, log) {
-    const { sources, containers } = await prepare(names, before, beforeImage);
+async function replaceGroup(names, before, beforeImage, pulled, dependencies, log) {
+    const { sources, containers } = await prepare(names, before, beforeImage, pulled);
     const [parent] = names;
     try {
         for (const [i, entry] of containers.entries()) await swap(entry, sources[i], dependencies, log);
@@ -477,7 +508,7 @@ function versionOf(image) {
     return revision && labels['org.opencontainers.image.source'] ? `${version} ${revision}` : version;
 }
 
-async function replace(name, log) {
+async function replace(name, log, review) {
     refuseUnfinished(name);
     const before = await needContainer(name);
     const blocker = blockerIn([before]);
@@ -491,11 +522,13 @@ async function replace(name, log) {
     const pulled = await inspect('image', ref);
     if (!pulled?.Id) throw new Error('cannot find the image after the pull');
     if (pulled.Id === before.Image) return { status: 'unchanged', reason: 'the pull gave no new image' };
+    const hold = await review(pulled);
+    if (hold) return { status: 'held', reason: hold };
 
     // Before the stop: the links are lost once the parent has gone
     const dependencies = await refreshDependencies();
     const names = groupOf(name, dependencies);
-    const failure = await inOrderAll(names.slice(1), () => whileReplacing(names, () => replaceGroup(names, before, beforeImage, dependencies, log)));
+    const failure = await inOrderAll(names.slice(1), () => whileReplacing(names, () => replaceGroup(names, before, beforeImage, pulled, dependencies, log)));
     // The links are the new ones now; the next caller derives them again anyway
     await refreshDependencies().catch(() => {});
     if (failure) return { status: 'failed', reason: failure };
@@ -507,12 +540,14 @@ async function replace(name, log) {
 /**
  * Updates a container to the newest image of its tag, along with those using
  * its network. Never rejects. Do not call it from inOrder().
- * @returns {Promise<{status: 'updated'|'unchanged'|'failed', reason?: string, preVersion?: string, postVersion?: string}>}
+ * @param {(image: object) => Promise<string|null>} [options.review]  given the image that
+ *   was pulled, says why it must not be used after all. Nothing has been stopped by then.
+ * @returns {Promise<{status: 'updated'|'unchanged'|'held'|'failed', reason?: string, preVersion?: string, postVersion?: string}>}
  */
-async function replaceContainer(name, { log = console.log } = {}) {
+async function replaceContainer(name, { log = console.log, review = async () => null } = {}) {
     try {
         // From before the pull, which is before any name is in replacing()
-        return await whileUpdating(() => inOrder(assertRef(name), () => replace(name, log)));
+        return await whileUpdating(() => inOrder(assertRef(name), () => replace(name, log, review)));
     } catch (error) {
         return { status: 'failed', reason: reasonOf(error) };
     }
@@ -544,18 +579,6 @@ async function recoverGroup(parent, log) {
     }
 }
 
-/** A container set aside with no record of whether it ran: it is never started. */
-async function recoverUnrecorded(name, log) {
-    const old = await findByName(aside(name));
-    if (!old || unfinishedNames().has(name)) return;
-    const current = await findByName(name);
-    const blocker = blockerIn([old, current].filter(Boolean));
-    if (blocker) return log(`${aside(name)} stays: ${blocker}`);
-    if (isUp(current) && await staysUp(current.Id)) return removeOld({ name, id: old.Id }, log);
-    log(`no record of the update of ${name}: putting the old container back, not starting it`);
-    await restore({ name, id: old.Id, wasRunning: false }, log);
-}
-
 async function setAsideNames() {
     const names = (await runStrict(['ps', '--all', '--format', '{{.Names}}'])).split(/[\n,]/);
     return names.filter((name) => name.endsWith(SUFFIX) && !name.includes('/')).map((name) => name.slice(0, -SUFFIX.length)).filter(Boolean);
@@ -574,9 +597,11 @@ async function recover(log = console.log) {
         const names = [...new Set(containers.map((entry) => entry.name))];
         await attempt(parent, () => whileUpdating(() => inOrderAll(names, () => whileReplacing(names, () => recoverGroup(parent, log)))));
     }
+    // An update is on record before it renames anything, so without that the container is someone else's
     await attempt('containers set aside', async () => {
+        const recorded = unfinishedNames();
         for (const name of await setAsideNames()) {
-            await attempt(name, () => whileUpdating(() => inOrder(name, () => whileReplacing([name], () => recoverUnrecorded(name, log)))));
+            if (!recorded.has(name)) log(`${aside(name)} is left alone: there is no record of an update of ${name}. ${name} is not updated while it exists.`);
         }
     });
 }
@@ -587,4 +612,4 @@ const _setDelay = (upMs, createMs = ACTION_TIMEOUT_MS) => {
     createTimeoutMs = createMs;
 };
 
-module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };
+module.exports = { SUFFIX, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };

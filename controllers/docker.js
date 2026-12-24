@@ -314,5 +314,5 @@ module.exports = {
     getNetworks, postNetworkRemove,
     getOrphansContainers, getOrphansNetworks, getOrphansVolumes,
     getPermissions, getStats, getUnusedContainers, postVolumeRemove,
-    postLogin, getContainerShell, getComposeCommand
+    postLogin, getContainerShell, getComposeCommand, split
 };

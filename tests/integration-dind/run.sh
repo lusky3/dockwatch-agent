@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DIND="dwa-dind-$$-${RANDOM}"
 KEY="dind-test-key"
 REPO="localhost:5000"
-CASES=4
+CASES=6
 PASSED=0
 ERRORS=0
 
@@ -147,6 +147,7 @@ YAML
     is 'it runs' "$(field web '{{.State.Status}}')" running
     is 'it serves the new version with the new command' "$(served web | tr '\n' ' ')" 'two two '
     is 'its published port answers' "$(inner sh -c 'nc -w 2 127.0.0.1 8080 </dev/null' | head -1)" two
+    # shellcheck disable=SC2016 # expanded in the container
     is 'it takes the new environment and keeps its own' "$(d exec web sh -c 'echo $LEVEL $ONLY $OWN')" 'two image2 mine'
     is 'stdin stays open' "$(field web '{{.Config.OpenStdin}}')" true
     is 'data in the named volume is kept' "$(d exec web cat /named/file)" kept
@@ -156,12 +157,59 @@ YAML
     is 'its MAC address is still left to Docker' "$(configured_mac web)" null
     is_not 'the container on its network is new too' "$(field sidecar '{{.Id}}')" "$sidecar"
     is 'that one is on the new network' "$(served sidecar | head -1)" two
+    # shellcheck disable=SC2016 # expanded in the container
     is 'an own command and variable win over the image' "$(field custom '{{json .Config.Cmd}}') $(d exec custom sh -c 'echo $LEVEL $ONLY')" '["sleep","9999"] mine image2'
     is 'an own MAC address is kept' "$(field custom '{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}')" 02:42:ac:11:00:99
     is 'a stopped container stays stopped' "$(field stopped '{{.State.Status}}')" created
     d start stopped >/dev/null
     is 'its own MAC address is kept' "$(field stopped '{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}')" 02:42:ac:11:00:98
     is 'nothing is left set aside' "$(d ps -aq --filter name=dwa-old)" ''
+}
+
+# The Docker API, for what the command line does not send
+create() {
+    d exec agent node -e '
+        const [path, body] = process.argv.slice(1);
+        require("node:http").request({ socketPath: "/var/run/docker.sock", path, method: "POST", headers: { "Content-Type": "application/json" } },
+            (res) => { res.resume(); process.exitCode = res.statusCode === 201 ? 0 : 1; }).end(body);
+    ' "/containers/create?name=$1" "$2"
+}
+
+unnamed_volumes() {
+    release vols one 'CMD ["sleep","9999"]'
+    d run -d -q --name by-cli -v /data "$REPO/vols:latest" >/dev/null
+    create by-bind "{\"Image\":\"$REPO/vols:latest\",\"Volumes\":{\"/data\":{}},\"HostConfig\":{\"Binds\":[\"/data\"]}}"
+    d start by-bind >/dev/null
+    is 'the bind is only a path' "$(field by-bind '{{json .HostConfig.Binds}}')" '["/data"]'
+    local name source
+    local -A before
+    source='{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
+    for name in by-cli by-bind; do
+        d exec "$name" sh -c 'echo kept >/data/file'
+        before[$name]=$(field "$name" "$source")
+        policy "$name" '"updates":1,"frequency":"* * * * *"'
+    done
+    release vols two 'CMD ["sleep","9999"]'
+    task pulls
+    for name in by-cli by-bind; do
+        wait_for "the update of $name" 120 logged "$name: updated"
+        is "$name is the new version, with its data" "$(d exec "$name" cat /version /data/file | tr '\n' ' ')" 'two kept '
+        is "$name has the same volume" "$(field "$name" "$source")" "${before[$name]}"
+    done
+}
+
+foreign_suffix() {
+    d run -d -q --name mine-dwa-old alpine:3 sleep 9999 >/dev/null
+    d create -q --name mine alpine:3 >/dev/null
+    local old new
+    old=$(field mine-dwa-old '{{.Id}} {{.State.StartedAt}}')
+    new=$(field mine '{{.Id}}')
+    d restart agent >/dev/null
+    wait_for 'the report' 60 logged 'mine-dwa-old is left alone'
+    is 'the one with the suffix is untouched' "$(field mine-dwa-old '{{.Id}} {{.State.StartedAt}}')" "$old"
+    is 'so is the other' "$(field mine '{{.Id}}')" "$new"
+    d rm -f mine-dwa-old mine >/dev/null
+    wait_for 'the agent' 60 inner wget -qO- http://127.0.0.1:9999/ping
 }
 
 update_broken() {
@@ -234,6 +282,8 @@ wait_for 'the agent' 60 inner wget -qO- http://127.0.0.1:9999/ping
 d exec agent regctl registry set --tls disabled "$REPO" >/dev/null 2>&1
 
 case_of 'An update keeps what is the container'"'"'s own and takes the rest from the new image' update_app
+case_of 'An update keeps unnamed volumes, however they were asked for' unnamed_volumes
+case_of 'A container that only has the suffix of a set aside one is left alone' foreign_suffix
 case_of 'A failed update puts the old container back' update_broken
 case_of 'An unhealthy container is restarted' restart_unhealthy
 case_of 'A prune removes only unnamed unused volumes' prune_volumes

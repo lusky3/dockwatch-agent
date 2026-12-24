@@ -2,6 +2,7 @@
 // own schedules, and records in file/pull what the registry has for them.
 const crypto = require('node:crypto');
 const getDb = require('../utils/database');
+const { truthy } = require('../middleware/params');
 const { restartWithDependencies } = require('../utils/containerActions');
 const { runStrict, runJson } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
@@ -9,7 +10,7 @@ const registry = require('../utils/registry');
 const { updateHold } = require('../utils/safety');
 const { isDue, minuteTracker } = require('../utils/schedule');
 const { getContainerRow, getContainerRows } = require('../utils/settings');
-const { SUFFIX, replaceContainer, recover, stopBlocker, updateBlocker, unfinished, reasonOf } = require('./update');
+const { SUFFIX, replaceContainer, recover, stopBlocker, updateBlocker, unfinished, reasonOf, ageOf } = require('./update');
 
 // The `updates` setting. 3 only records what was found.
 const UPDATE = 1;
@@ -99,7 +100,7 @@ async function check(name, { settings, log, askRegistry, found }) {
 
     const planned = Number(getContainerRow(name)?.updates);
     if (!REPORTING.includes(planned)) return;
-    const age = await registry.ageDays(image, latest).catch((error) => {
+    let age = await registry.ageDays(image, latest).catch((error) => {
         log(`${name}: age of ${image} unknown: ${error.message}`);
         return null;
     });
@@ -110,27 +111,36 @@ async function check(name, { settings, log, askRegistry, found }) {
     const mode = Number(row?.updates);
     if (!REPORTING.includes(mode)) return;
     const { minAge } = row;
-    const notify = !row.disableNotifications;
+    const notify = !truthy(row.disableNotifications);
 
     if (mode === UPDATE) {
         const hold = updateHold({ image, age, minAge, settings }) ?? blocker;
         if (hold) {
             log(`${name}: not updated, ${hold}`);
         } else {
-            const result = await replaceContainer(name, { log });
+            let installed = latest;
+            // The tag can have moved on since, to an image that was not asked about
+            const review = async (pulled) => {
+                const own = (pulled.RepoDigests ?? []).map(digestOf);
+                if (own.includes(latest)) return null;
+                installed = own.at(-1) ?? latest;
+                age = ageOf(pulled);
+                return updateHold({ image, age, minAge, settings });
+            };
+            const result = await replaceContainer(name, { log, review });
             log(`${name}: ${result.status}${result.reason ? `, ${result.reason}` : ''}`);
             if (result.status === 'unchanged') return;
             if (result.status === 'updated') {
-                writePullEntry(name, latest, latest);
+                writePullEntry(name, installed, installed);
                 if (notify) found.updated.push({
                     container: name,
                     image: image.includes('/') ? image : `library/${image}`,
                     pre: { digest: current.replace('sha256:', ''), version: result.preVersion },
-                    post: { digest: latest.replace('sha256:', ''), version: result.postVersion },
+                    post: { digest: installed.replace('sha256:', ''), version: result.postVersion },
                 });
                 return;
             }
-            // It failed, so the update is still to be had
+            // It failed or was held back, so the update is still to be had
         }
     }
     if (notify) found.available.push({ container: name, minAge, age: age ?? 0 });
@@ -166,7 +176,7 @@ async function run({ now, settings, log }) {
         const name = nameByHash.get(row.hash);
         return {
             name,
-            restart: Boolean(row.autoRestart) && wasDue(row.autoRestartFrequency, minutes, `${name}: restart`, log),
+            restart: truthy(row.autoRestart) && wasDue(row.autoRestartFrequency, minutes, `${name}: restart`, log),
             check: Boolean(Number(row.updates)) && wasDue(row.frequency, minutes, `${name}: update check`, log),
         };
     });

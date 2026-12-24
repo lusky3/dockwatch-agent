@@ -3,6 +3,7 @@ const { Cron } = require('croner');
 const { getSettings } = require('./settings');
 const { appendLog } = require('./logger');
 const { notify } = require('./notify');
+const { truthy } = require('../middleware/params');
 
 const MINUTE_MS = 60_000;
 
@@ -99,7 +100,7 @@ const context = (name, { now = new Date(), settings = getSettings(), log = logge
     now, settings, log, ...(manual && { manual }),
 });
 
-const isDisabled = (job, settings) => Boolean(job.disabledKey) && !['', '0'].includes(settings[job.disabledKey] ?? '');
+const isDisabled = (job, settings) => Boolean(job.disabledKey) && truthy(settings[job.disabledKey]);
 
 /** Why the job cannot start now, if it cannot. */
 function blocked(job, settings) {

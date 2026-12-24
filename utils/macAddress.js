@@ -28,6 +28,8 @@ async function withOwnMac(inspect) {
     if (mac === null) return inspect;
     const copy = structuredClone(inspect);
     copy.NetworkSettings.Networks[network].MacAddress = mac;
+    // Where older versions have it, and only if the user set it
+    if (mac) copy.Config.MacAddress = mac;
     return copy;
 }
 

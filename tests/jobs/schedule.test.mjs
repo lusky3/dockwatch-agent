@@ -212,7 +212,7 @@ describe('runJob', () => {
         setSetting('taskPruneDisabled', '1');
         expect(await runJob('prune')).toBe('disabled');
         expect(prune.run).not.toHaveBeenCalled();
-        for (const value of ['', '0']) {
+        for (const value of ['', '0', 'false']) {
             setSetting('taskPruneDisabled', value);
             expect(await runJob('prune')).toBe('ran');
         }
