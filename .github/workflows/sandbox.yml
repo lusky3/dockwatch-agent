@@ -34,6 +34,9 @@ on:
       - "tests/integration-dind/**"
       - ".github/workflows/sandbox.yml"
 
+permissions:
+  contents: read
+
 env:
   API_KEY: test-sandbox-key
 
