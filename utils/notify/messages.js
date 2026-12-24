@@ -1,5 +1,6 @@
 // Ports of upstream's notification templates, test payloads and message
-// builders. The text is upstream's to the byte, quirks included.
+// builders. The wording is upstream's; its broken escaping, empty Mattermost
+// tables and missing Telegram security message are fixed rather than copied.
 const { byteConversion } = require('../containerStats');
 
 const APP_NAME = 'Dockwatch';
@@ -97,50 +98,109 @@ const size = (bytes) => byteConversion(Number(bytes) || 0);
 
 const update = (u) => `${text(u.container)} [${text(u.pre?.version)} → ${text(u.post?.version)}]`;
 const change = (c) => `${text(c.container)} [${text(c.previous)} → ${text(c.current)}]`;
+const container = (entry) => text(entry.container);
 
-/** The lines the two builders share: intrusion and backup. */
-function details(payload) {
+// Text stays as it is, sizes in bytes are converted
+const imageSize = (value) => (/^\d*(\.\d+)?$/.test(text(value)) ? size(value) : text(value));
+const image = (entry) => `${text(entry.cr)} (${imageSize(entry.size)})`;
+
+const LEVELS = ['Critical', 'High', 'Medium', 'Low', 'Unknown'];
+
+/*
+ * The parts both builders share take `esc`, which makes a piece of plain text
+ * safe for the platform: values and the words around them, never markup.
+ */
+
+/** The lines of a security, intrusion or backup message. */
+function details(payload, esc) {
+    let lines;
     if (payload.event === 'backup') {
-        return `Type: ${text(payload.type)}\nStatus: ${text(payload.status)}\n`
-            + (payload.runtime ? `Runtime: ${payload.runtime}\n` : '')
-            + (payload.size ? `Size: ${payload.size}\n` : '')
-            + '\n';
+        lines = [`Type: ${text(payload.type)}`, `Status: ${text(payload.status)}`];
+        if (payload.runtime) lines.push(`Runtime: ${payload.runtime}`);
+        if (payload.size) lines.push(`Size: ${payload.size}`);
+    } else {
+        lines = [`Type: ${text(payload.type)}`, `IP: ${text(payload.ip)}`, `Method: ${text(payload.method)}`, `URI: ${text(payload.uri)}`];
+        for (const [key, label] of [['username', 'Username'], ['apikey', 'API key'], ['container', 'Container'], ['token', 'Token'], ['details', 'Details']]) {
+            if (payload[key]) lines.push(`${label}: ${payload[key]}`);
+        }
     }
-    let message = `Type: ${text(payload.type)}\nIP: ${text(payload.ip)}\nMethod: ${text(payload.method)}\nURI: ${text(payload.uri)}\n`;
-    for (const [key, label] of [['username', 'Username'], ['apikey', 'API key'], ['container', 'Container'], ['token', 'Token'], ['details', 'Details']]) {
-        if (payload[key]) message += `${label}: ${payload[key]}\n`;
-    }
-    return `${message}\n`;
+    return `${lines.map((line) => esc(line)).join('\n')}\n\n`;
 }
 
-function usage(payload) {
+function vulnerabilities(payload, esc) {
+    const counts = LEVELS.map((level) => `${esc(`- ${level}: ${text(payload[level.toLowerCase()])}`)}\n`).join('');
+    return `${esc(`Containers: ${text(payload.containers)}`)}\n\n*Vulnerabilities*:\n${counts}\n`;
+}
+
+function usage(payload, esc) {
     let message = '';
     for (const [key, label] of [['mem', 'Memory'], ['cpu', 'CPU']]) {
         if (!payload[key]) continue;
-        message += `*${label}* (>= ${text(payload[`${key}Threshold`])}%):\n`;
-        for (const entry of payload[key]) message += `- ${text(entry.container)} → ${text(entry.usage)}%\n`;
+        message += `*${label}* ${esc(`(>= ${text(payload[`${key}Threshold`])}%):`)}\n`;
+        for (const entry of payload[key]) message += `${esc(`- ${text(entry.container)} → ${text(entry.usage)}%`)}\n`;
         message += '\n';
     }
     return message;
 }
 
-const list = (title, entries, line) => (entries ? `${title}\n${entries.map((entry) => `- ${line(entry)}\n`).join('')}\n` : '');
-const container = (entry) => text(entry.container);
+// Every character MarkdownV2 reserves
+const escapeTelegram = (value) => text(value).replaceAll(/[_*[\]()~`>#+\-=|{}.!\\]/g, String.raw`\$&`);
 
-/** MarkdownV2 escaping of the characters upstream escapes. */
-const escapeTelegram = (message) => message.replaceAll(/[-.()<>=[\]_]/g, String.raw`\$&`);
+// Telegram refuses a longer message
+const TELEGRAM_LIMIT = 4095;
+const BULLET = String.raw`\- `;
+
+// Markup left open would be refused, so a line holding some is never cut
+const hasMarkup = (line) => /[*_`]/.test(line.replaceAll(/\\./g, ''));
+
+/** `line` cut to `length`, without half an escape or half a character. */
+function cut(line, length) {
+    const head = line.slice(0, Math.max(0, length)).replace(/[\uD800-\uDBFF]$/, '');
+    const backslashes = head.length - head.replace(/\\+$/, '').length;
+    return backslashes % 2 ? head.slice(0, -1) : head;
+}
+
+/** Drops lines from the end, saying how many list entries went with them. */
+function truncate(message, tail) {
+    if (message.length + tail.length <= TELEGRAM_LIMIT) return message + tail;
+    const lines = message.split('\n');
+    // Room for the longest note
+    const room = TELEGRAM_LIMIT - tail.length - `\n… and ${lines.length} more`.length;
+    const kept = [];
+    let length = 0;
+    for (const line of lines) {
+        if (length + line.length + 1 > room) break;
+        kept.push(line);
+        length += line.length + 1;
+    }
+    let dropped = lines.slice(kept.length).filter((line) => line.startsWith(BULLET)).length;
+    // With no entry to count, such as one huge detail, keep what fits of it
+    const next = lines[kept.length];
+    if (!dropped && !hasMarkup(next)) kept.push(cut(next, room - length));
+    const note = dropped ? `… and ${dropped} more` : '…';
+    return `${kept.join('\n').trimEnd()}\n${note}${tail}`;
+}
+
+/** `title` with a line for each entry, or with upstream's count of them. */
+function list(title, entries, line) {
+    if (!entries) return '';
+    if (!Array.isArray(entries)) return `${title} ${escapeTelegram(entries)}\n\n`;
+    return `${title}\n${entries.map((entry) => `${escapeTelegram(`- ${line(entry)}`)}\n`).join('')}\n`;
+}
 
 function buildTelegramMessage(payload, test = false) {
-    const server = `Server: _${text(payload.server?.name)}_\n`;
+    const esc = escapeTelegram;
+    // An empty italic is refused, so no name means no line
+    const server = payload.server?.name ? `Server: _${esc(payload.server.name)}_\n` : '';
     const heading = (title) => `${APP_NAME}: ${title}\n${server}`;
     const builders = {
-        test: () => `${APP_NAME}: Test\n\n${text(payload.message)}\n\n`,
-        health: () => `${heading('Health')}\n*${text(payload.container)}* → Restarted at ${clock()}\n\n`,
+        test: () => `${APP_NAME}: Test\n\n${esc(payload.message)}\n\n`,
+        health: () => `${heading('Health')}\n*${esc(payload.container)}* → Restarted at ${esc(clock())}\n\n`,
         prune: () => `${heading('Pruned')}\n`
-            + list('*Networks:*', payload.network, (n) => n.replaceAll('_', String.raw`\_`))
-            + list('*Volumes:*', payload.volume, (v) => truncateMiddle(v, 20))
+            + list('*Networks:*', payload.network, String)
+            + list('*Volumes:*', payload.volume, (v) => truncateMiddle(String(v), 20))
             + list('*Images:*', payload.image, String)
-            + list('*Image List:*', payload.imageList, (i) => `${text(i.cr)} (${size(i.size)})`),
+            + list('*Image List:*', payload.imageList, image),
         state: () => `${heading('Container state change')}\n`
             + list('*Added*:', payload.added, container)
             + list('*Removed*:', payload.removed, container)
@@ -148,64 +208,63 @@ function buildTelegramMessage(payload, test = false) {
         updates: () => `${heading('Updates')}\n`
             + list('*Available*:', payload.available, container)
             + list('*Updated*:', payload.updated, update),
-        usage: () => `${heading('High usage')}\n${usage(payload)}`,
-        intrusion: () => heading('Intrusion') + details(payload),
-        backup: () => heading('Backup') + details(payload),
+        usage: () => `${heading('High usage')}\n${usage(payload, esc)}`,
+        security: () => heading('Security') + vulnerabilities(payload, esc),
+        intrusion: () => heading('Intrusion') + details(payload, esc),
+        backup: () => heading('Backup') + details(payload, esc),
     };
     const message = Object.hasOwn(builders, payload.event) ? builders[payload.event]() : '';
-    return escapeTelegram(test ? message + TEST_MARK : message);
+    // Inside a code span the brackets need no escape
+    return truncate(message, test ? TEST_MARK : '');
 }
 
-const named = (entries, key = 'container') => (entries ?? []).filter((entry) => String(entry[key] ?? '').trim());
+const named = (entries) => (entries ?? []).filter((entry) => text(entry.container).trim());
+
+// A pipe or a line break would break the table
+const cell = (value) => text(value).replaceAll(/\r?\n/g, ' ').replaceAll('|', String.raw`\|`);
+
+/** A row for a list of names or a count, or none when there is neither. */
+function row(label, values) {
+    if (!values) return [];
+    const joined = Array.isArray(values) ? values.filter((v) => text(v).trim()).join(', ') : values;
+    return joined ? [`| ${label} | ${cell(joined)} |`] : [];
+}
 
 /** A table with no rows is no message. */
 const table = (header, column, rows) => (rows.length
     ? `${header}| Type | ${column} |\n| ----- | ----- |\n${rows.join('\n')}\n`
     : '');
 
-const row = (label, values, separator = ', ') => (values.length ? [`| ${label} | ${values.join(separator)} |`] : []);
-
-function mattermostPrune(header, payload) {
-    // Upstream only appends a volume, image or list entry to a list that
-    // already has one, so those rows are empty and an image list drops it all
-    if (payload.imageList) return '';
-    const rows = [
-        ...row('Networks', (payload.network ?? []).filter((n) => n.trim())),
-        ...(payload.volume ? ['| Volumes |  |'] : []),
-        ...(payload.image ? ['| Images |  |'] : []),
-    ];
-    return table(header, 'Pruned', rows);
-}
-
-function mattermostState(header, payload) {
-    const rows = [
-        ...row('Added', named(payload.added).map(container)),
-        ...row('Removed', named(payload.removed).map(container)),
-        // Upstream's condition is inverted: the row appears only with no names
-        ...(payload.changes && !named(payload.changes).length ? ['| Changed |  |'] : []),
-    ];
-    return table(header, 'Container', rows);
-}
+// A count, or each entry through `line`
+const each = (entries, line) => (Array.isArray(entries) ? entries.map(line) : entries);
 
 function buildMattermostMessage(payload, test = false) {
+    const plain = text;
     const server = `Server: _${text(payload.server?.name)}_\n`;
     const heading = (title) => `##### ${APP_NAME}: ${title}\n${server}`;
     const warning = (title) => `##### :warning: ${APP_NAME}: ${title}\n${server}`;
     const builders = {
         test: () => `##### ${APP_NAME}: Test\n\n${text(payload.message)}\n\n`,
         health: () => `${heading('Health')}\n*${text(payload.container)}* → Restarted at ${clock()}\n\n`,
-        prune: () => mattermostPrune(`${heading('Pruned')}\n`, payload),
-        state: () => mattermostState(`${heading('Container state change')}\n`, payload),
+        prune: () => table(`${heading('Pruned')}\n`, 'Pruned', [
+            ...row('Networks', payload.network),
+            ...row('Volumes', each(payload.volume, (v) => truncateMiddle(String(v), 20))),
+            ...row('Images', payload.image),
+            ...row('Image List', each(payload.imageList, image)),
+        ]),
+        state: () => table(`${heading('Container state change')}\n`, 'Container', [
+            ...row('Added', named(payload.added).map(container)),
+            ...row('Removed', named(payload.removed).map(container)),
+            ...row('Changed', named(payload.changes).map(change)),
+        ]),
         updates: () => table(`${heading('Updates')}\n`, 'Container', [
             ...row('Available', named(payload.available).map(container)),
-            ...row('Updated', named(payload.updated).map(update), '\n'),
+            ...row('Updated', named(payload.updated).map(update)),
         ]),
-        usage: () => `${warning('High usage')}\n${usage(payload)}`,
-        security: () => `${heading('Security')}Containers: ${text(payload.containers)}\n\n*Vulnerabilities*:\n`
-            + ['Critical', 'High', 'Medium', 'Low', 'Unknown'].map((level) => `- ${level}: ${text(payload[level.toLowerCase()])}\n`).join('')
-            + '\n',
-        intrusion: () => warning('Intrusion') + details(payload),
-        backup: () => heading('Backup') + details(payload),
+        usage: () => `${warning('High usage')}\n${usage(payload, plain)}`,
+        security: () => heading('Security') + vulnerabilities(payload, plain),
+        intrusion: () => warning('Intrusion') + details(payload, plain),
+        backup: () => heading('Backup') + details(payload, plain),
     };
     const message = Object.hasOwn(builders, payload.event) ? builders[payload.event]() : '';
     return test ? message + TEST_MARK : message;

@@ -36,7 +36,8 @@ const PLATFORMS = {
             url: String(url),
             body: { text: buildMattermostMessage(payload, test), username: String(username ?? '').trim() },
         }),
-        reason: (reply) => reply?.description ?? reply?.message,
+        // No reason from the reply: it can echo part of the webhook address
+        reason: () => undefined,
     },
 };
 
@@ -60,17 +61,21 @@ async function post({ url, headers, body }) {
 }
 
 function mask(message, secrets) {
-    return secrets.reduce((masked, secret) => masked.replaceAll(secret, '***'), String(message)).slice(0, ERROR_LENGTH);
+    const masked = secrets.reduce((result, secret) => result.replaceAll(secret, '***'), String(message));
+    return masked.replaceAll(/\s+/g, ' ').trim().slice(0, ERROR_LENGTH);
 }
 
-/** Never rejects. Resolves {code, error}, with code 200 once delivered. */
+/**
+ * Never rejects. Resolves {code, error}, with code 200 once delivered. A test
+ * makes one attempt, so that the primary gets its answer in time.
+ */
 async function send(platform, parameters, payload, test) {
     const missing = platform.required.find((key) => !parameters[key]);
     if (missing) return { code: 400, error: `Missing ${missing}` };
 
     const request = platform.request(parameters, payload, test);
     let result = await post(request);
-    if (!FINAL.has(result.code)) {
+    if (!test && !FINAL.has(result.code)) {
         await new Promise((resolve) => { setTimeout(resolve, RETRY_MS); });
         result = await post(request);
     }

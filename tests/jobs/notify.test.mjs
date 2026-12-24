@@ -6,7 +6,7 @@ import { loadApp } from '../helpers/app.mjs';
 const require = createRequire(import.meta.url);
 const t = loadApp();
 const { notify, notifyLink } = require('../../utils/notify');
-const { buildTelegramMessage, buildMattermostMessage, filterPayload } = require('../../utils/notify/messages');
+const { buildTelegramMessage, buildMattermostMessage, filterPayload, testPayloads } = require('../../utils/notify/messages');
 const { runJob, JOBS } = require('../../utils/schedule.js');
 
 const NOTIFIARR = 1;
@@ -103,7 +103,7 @@ describe('notify', () => {
         expect(request().url).toBe('https://api.telegram.org/bot123:SECRET-2/sendMessage');
         expect(request().body).toEqual({
             chat_id: '-100',
-            text: 'Dockwatch: Container state change\nServer: \\_node\\-a\\_\n\n*Added*:\n\\- web\n\n',
+            text: 'Dockwatch: Container state change\nServer: _node\\-a_\n\n*Added*:\n\\- web\n\n',
             parse_mode: 'MarkdownV2',
             disable_web_page_preview: true,
         });
@@ -170,6 +170,20 @@ describe('notify', () => {
         expectNoSecrets(logged());
     });
 
+    it('reports only the status of a Mattermost failure, never its reply', async () => {
+        const id = addLink(MATTERMOST, ['health']);
+        fetchMock.mockImplementation(async () => respond(401, { message: 'Cannot POST /hooks/SECRET-3', description: '/hooks/SECRET-3' }));
+        expect(await notify('health', HEALTH)).toEqual([{ linkId: id, code: 401 }]);
+        expect(await notifyLink(id, 'health')).toEqual({ code: 401, result: 'Code 401, no reason given' });
+        expectNoSecrets(logged());
+    });
+
+    it('collapses the whitespace of a remote reply', async () => {
+        fetchMock.mockImplementation(async () => respond(400, { details: { response: ' bad\n\n  request\t here ' } }));
+        const id = addLink(NOTIFIARR, ['health']);
+        expect((await notifyLink(id, 'health')).result).toBe('Code 400, bad request here');
+    });
+
     it('logs each platform to its own notification log', async () => {
         const id = addLink(NOTIFIARR, ['health']);
         await notify('health', HEALTH);
@@ -207,6 +221,19 @@ describe('notifyLink', () => {
         expect(await notifyLink(id, 'test')).toEqual({ code: 401, result: 'Code 401, bad key ***' });
     });
 
+    it.each([500, 0])('makes exactly one attempt, even on code %i', async (status) => {
+        vi.useFakeTimers();
+        fetchMock.mockImplementation(async () => {
+            if (!status) throw new TypeError('fetch failed');
+            return respond(status);
+        });
+        const id = addLink(NOTIFIARR, []);
+        // Resolves without any timer being advanced, so no retry is waited for
+        expect((await notifyLink(id, 'test')).code).toBe(status);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
     it('fails for an unknown link or trigger', async () => {
         const id = addLink(NOTIFIARR, []);
         expect((await notifyLink(999, 'test')).code).toBe(400);
@@ -220,10 +247,10 @@ describe('message text', () => {
     const pre = { version: '1.0', digest: 'a' };
     const post = { version: '1.1', digest: 'b' };
     const table = (title, column, ...rows) => [`##### Dockwatch: ${title}`, 'Server: _node-a_', '', `| Type | ${column} |`, '| ----- | ----- |', ...rows, ''].join('\n');
-    const escaped = String.raw`Server: \_node\-a\_`;
+    const escaped = String.raw`Server: _node\-a_`;
     const lines = (...parts) => parts.join('\n');
 
-    // trigger, payload, Telegram text, Mattermost text: as upstream's builders
+    // trigger, payload, Telegram text, Mattermost text
     const fixtures = [
         ['updated', { event: 'updates', updated: [{ container: 'web', pre, post }] },
             lines('Dockwatch: Updates', escaped, '', '*Updated*:', String.raw`\- web \[1\.0 → 1\.1\]`, '', ''),
@@ -231,21 +258,19 @@ describe('message text', () => {
         ['updates', { event: 'updates', available: [{ container: 'my_app' }, { container: 'db' }] },
             lines('Dockwatch: Updates', escaped, '', '*Available*:', String.raw`\- my\_app`, String.raw`\- db`, '', ''),
             table('Updates', 'Container', '| Available | my_app, db |')],
-        // Upstream's Mattermost builder lists changes only when there are none
         ['stateChange', { event: 'state', changes: [{ container: 'web', previous: 'running', current: 'exited' }] },
             lines('Dockwatch: Container state change', escaped, '', '*Changed*:', String.raw`\- web \[running → exited\]`, '', ''),
-            ''],
+            table('Container state change', 'Container', '| Changed | web [running → exited] |')],
         ['added', { event: 'state', added: [{ container: 'web' }] },
             lines('Dockwatch: Container state change', escaped, '', '*Added*:', String.raw`\- web`, '', ''),
             table('Container state change', 'Container', '| Added | web |')],
         ['removed', { event: 'state', removed: [{ container: 'web' }] },
             lines('Dockwatch: Container state change', escaped, '', '*Removed*:', String.raw`\- web`, '', ''),
             table('Container state change', 'Container', '| Removed | web |')],
-        // Upstream's Mattermost builder never adds a volume or image name
         ['prune', { event: 'prune', network: ['a_default'], volume: ['0123456789abcdefghijklmnop'], image: ['9ae98bd7cfec'] },
-            lines('Dockwatch: Pruned', escaped, '', '*Networks:*', String.raw`\- a\\_default`, '',
+            lines('Dockwatch: Pruned', escaped, '', '*Networks:*', String.raw`\- a\_default`, '',
                 '*Volumes:*', String.raw`\- 0123456\.\.\.\.\.jklmnop`, '', '*Images:*', String.raw`\- 9ae98bd7cfec`, '', ''),
-            table('Pruned', 'Pruned', '| Networks | a_default |', '| Volumes |  |', '| Images |  |')],
+            table('Pruned', 'Pruned', '| Networks | a_default |', '| Volumes | 0123456.....jklmnop |', '| Images | 9ae98bd7cfec |')],
         ['cpuHigh', { event: 'usage', cpu: [{ container: 'web', usage: '12.34' }], cpuThreshold: '10' },
             lines('Dockwatch: High usage', escaped, '', String.raw`*CPU* \(\>\= 10%\):`, String.raw`\- web → 12\.34%`, '', ''),
             lines('##### :warning: Dockwatch: High usage', 'Server: _node-a_', '', '*CPU* (>= 10%):', '- web → 12.34%', '', '')],
@@ -255,9 +280,9 @@ describe('message text', () => {
         ['health', { event: 'health', container: 'web', restarted: 1 },
             lines('Dockwatch: Health', escaped, '', '*web* → Restarted at 3:05 PM', '', ''),
             lines('##### Dockwatch: Health', 'Server: _node-a_', '', '*web* → Restarted at 3:05 PM', '', '')],
-        // Upstream's Telegram builder has no security case
         ['security', { event: 'security', containers: 2, critical: 1, high: 0 },
-            '',
+            lines('Dockwatch: Security', escaped, 'Containers: 2', '', '*Vulnerabilities*:',
+                String.raw`\- Critical: 1`, String.raw`\- High: `, String.raw`\- Medium: `, String.raw`\- Low: `, String.raw`\- Unknown: `, '', ''),
             lines('##### Dockwatch: Security', 'Server: _node-a_', 'Containers: 2', '', '*Vulnerabilities*:',
                 '- Critical: 1', '- High: ', '- Medium: ', '- Low: ', '- Unknown: ', '', '')],
         ['intrusion', { event: 'intrusion', type: 'invalid_login', ip: '192.0.2.1', method: 'POST', uri: '/x', username: 'a' },
@@ -276,21 +301,123 @@ describe('message text', () => {
         vi.setSystemTime(new Date(2026, 0, 5, 15, 5));
     });
 
-    it.each(fixtures)('matches upstream for %s', (trigger, payload, telegram, mattermost) => {
+    it.each(fixtures)('builds the message for %s', (trigger, payload, telegram, mattermost) => {
         const filtered = { ...filterPayload(trigger, payload), server };
         expect(buildTelegramMessage(filtered)).toBe(telegram);
         expect(buildMattermostMessage(filtered)).toBe(mattermost);
     });
 
-    it('lists pruned images with their size on Telegram and, as upstream, nothing on Mattermost', () => {
-        const payload = { event: 'prune', imageList: [{ cr: 'a/b:1', size: '400000' }, { cr: 'c', size: 0 }], server };
+    it('lists pruned images with their size, given in bytes or as text', () => {
+        const imageList = [{ cr: 'a/b:1', size: '400000' }, { cr: 'c', size: 0 }, { cr: 'd', size: '125MB' }, { cr: 'e', size: '1.5GB' }];
+        const payload = { event: 'prune', imageList, server };
         expect(buildTelegramMessage(payload)).toBe(lines('Dockwatch: Pruned', escaped, '', '*Image List:*',
-            String.raw`\- a/b:1 \(390\.63 KiB\)`, String.raw`\- c \(0\)`, '', ''));
-        expect(buildMattermostMessage(payload)).toBe('');
+            String.raw`\- a/b:1 \(390\.63 KiB\)`, String.raw`\- c \(0\)`, String.raw`\- d \(125MB\)`, String.raw`\- e \(1\.5GB\)`, '', ''));
+        expect(buildMattermostMessage(payload)).toBe(table('Pruned', 'Pruned', '| Image List | a/b:1 (390.63 KiB), c (0), d (125MB), e (1.5GB) |'));
+    });
+
+    it('takes the counts upstream prune sends', () => {
+        const payload = { ...filterPayload('prune', { event: 'prune', network: 2, volume: 0, image: 3, imageList: [] }), server };
+        expect(buildTelegramMessage(payload)).toBe(lines('Dockwatch: Pruned', escaped, '', '*Networks:* 2', '', '*Images:* 3', '', ''));
+        expect(buildMattermostMessage(payload)).toBe(table('Pruned', 'Pruned', '| Networks | 2 |', '| Images | 3 |'));
+    });
+
+    it('keeps the Mattermost table whole with several containers and odd names', () => {
+        const updated = [{ container: 'a|b', pre, post }, { container: 'c\nd', pre, post }];
+        expect(buildMattermostMessage({ event: 'updates', updated, server }))
+            .toBe(table('Updates', 'Container', String.raw`| Updated | a\|b [1.0 → 1.1], c d [1.0 → 1.1] |`));
+        const changes = [{ container: 'a', previous: 'x', current: 'y' }, { container: 'b', previous: 'y', current: 'x' }];
+        expect(buildMattermostMessage({ event: 'state', changes, added: [{ container: 'n' }], server }))
+            .toBe(table('Container state change', 'Container', '| Added | n |', '| Changed | a [x → y], b [y → x] |'));
+    });
+
+    it('leaves the server line off Telegram without a name, as an empty italic is rejected', () => {
+        expect(buildTelegramMessage({ event: 'health', container: 'web' })).toBe(lines('Dockwatch: Health', '', '*web* → Restarted at 3:05 PM', '', ''));
     });
 
     it('drops the values PHP calls empty', () => {
         expect(filterPayload('prune', { event: 'prune', network: [], volume: '0', image: null, imageList: false, other: 1 })).toEqual({ event: 'prune' });
+    });
+});
+
+const SPECIALS = '_*[]()~`>#+-=|{}.!\\';
+const TEST_MARK = '`[TEST NOTIFICATION]`';
+/** The specials Telegram would read as markup: those with no backslash before them. */
+const markup = (message) => message.replaceAll(TEST_MARK, '').replaceAll(/\\[_*[\]()~`>#+\-=|{}.!\\]/g, '')
+    .replaceAll(/[^_*[\]()~`>#+\-=|{}.!\\]/g, '');
+
+describe('Telegram escaping', () => {
+    // Every field a message interpolates, filled with `v`
+    const payloads = (v) => [
+        { event: 'test', message: v },
+        { event: 'health', container: v },
+        { event: 'prune', network: [v], volume: [v], image: [v], imageList: [{ cr: v, size: v }] },
+        { event: 'prune', network: v, volume: v, image: v },
+        { event: 'state', added: [{ container: v }], removed: [{ container: v }], changes: [{ container: v, previous: v, current: v }] },
+        { event: 'updates', available: [{ container: v }], updated: [{ container: v, pre: { version: v }, post: { version: v } }] },
+        { event: 'usage', mem: [{ container: v, usage: v }], memThreshold: v, cpu: [{ container: v, usage: v }], cpuThreshold: v },
+        { event: 'security', containers: v, critical: v, high: v, medium: v, low: v, unknown: v },
+        { event: 'intrusion', type: v, ip: v, method: v, uri: v, username: v, apikey: v, container: v, token: v, details: v },
+        { event: 'backup', type: v, status: v, runtime: v, size: v },
+    ];
+    const build = (v) => payloads(v).map((payload) => buildTelegramMessage({ ...payload, server: { name: v } }, true));
+
+    it('backslashes every special of every value, leaving only the intended markup', () => {
+        const value = `v${SPECIALS}v`;
+        const plain = build('plain');
+        build(value).forEach((message, index) => {
+            expect(markup(message)).toBe(markup(plain[index]));
+            expect(markup(message)).toMatch(/^(__|\*\*)*$/);
+        });
+    });
+
+    it('escapes a value once', () => {
+        const message = buildTelegramMessage({ event: 'prune', network: ['x_default'], server: { name: 'a\\b' } });
+        expect(message).toContain(String.raw`\- x\_default`);
+        expect(message).toContain(String.raw`Server: _a\\b_`);
+    });
+
+    it.each(Object.keys(testPayloads()))('sends a clean %s test message on both platforms', (name) => {
+        const payload = { ...filterPayload(name, testPayloads()[name]), server: { name: 'node_a' } };
+        const telegram = buildTelegramMessage(payload, true);
+        expect(telegram.replace(TEST_MARK, '').split('\n').length).toBeGreaterThan(2);
+        expect(markup(telegram)).toMatch(/^(__|\*\*)*$/);
+        expect(buildMattermostMessage(payload, true)).not.toBe(TEST_MARK);
+    });
+});
+
+describe('Telegram length', () => {
+    const server = { name: 'node-a' };
+
+    it('cuts whole entries and counts the rest', () => {
+        const available = Array.from({ length: 500 }, (_, i) => ({ container: `app_${i}.service` }));
+        const message = buildTelegramMessage({ event: 'updates', available, server });
+        expect(message.length).toBeLessThan(4096);
+        expect(message.length).toBeGreaterThan(3900);
+        const kept = message.split('\n').filter((line) => line.startsWith('\\- '));
+        expect(kept.at(-1)).toMatch(/^\\- app\\_\d+\\\.service$/);
+        expect(message.endsWith(`\n… and ${500 - kept.length} more`)).toBe(true);
+    });
+
+    it('keeps the test mark after a cut', () => {
+        const added = Array.from({ length: 800 }, () => ({ container: 'web' }));
+        const message = buildTelegramMessage({ event: 'state', added, server }, true);
+        expect(message.length).toBeLessThan(4096);
+        expect(message).toMatch(new RegExp('… and \\d+ more`\\[TEST NOTIFICATION\\]`$'));
+    });
+
+    it.each([0, 1])('cuts inside one long line without splitting an escape (offset %i)', (offset) => {
+        const details = 'a'.repeat(offset) + '.'.repeat(5000);
+        const message = buildTelegramMessage({ event: 'intrusion', type: 't', details, server });
+        expect(message.length).toBeLessThan(4096);
+        expect(message.length).toBeGreaterThan(4000);
+        expect(message.endsWith('\\.\n…')).toBe(true);
+        expect(markup(message)).toBe('__');
+    });
+
+    it('drops a long bold or italic line rather than cut it open', () => {
+        const message = buildTelegramMessage({ event: 'health', container: 'c'.repeat(5000), server });
+        expect(message.length).toBeLessThan(4096);
+        expect(markup(message)).toBe('__');
     });
 });
 

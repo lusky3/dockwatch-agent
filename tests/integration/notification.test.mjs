@@ -35,16 +35,12 @@ describe('POST /api/notification/test', () => {
         expect(res.body).toEqual({ code: 401, error: 'Test notification failed: Code 401, no' });
     });
 
-    it('answers 500 when nothing was reached', async () => {
-        vi.useFakeTimers({ toFake: ['setTimeout'] });
+    it('answers 500 after one attempt when nothing was reached', async () => {
         fetchMock.mockImplementation(async () => { throw new TypeError('fetch failed'); });
-        const pending = t.post('/api/notification/test', { linkId, name: 'test' }).then((res) => res);
-        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-        await vi.advanceTimersByTimeAsync(5000);
-        const res = await pending;
-        vi.useRealTimers();
+        const res = await t.post('/api/notification/test', { linkId, name: 'test' });
         expect(res.status).toBe(500);
         expect(res.body.error).toBe('Test notification failed: Code 0, TypeError');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it.each([{}, { linkId: 1 }, { name: 'test' }])('rejects %j', async (body) => {
