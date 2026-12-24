@@ -86,6 +86,11 @@ it('makes one automatic backup a day', async () => {
     expect(fs.readdirSync(root).sort()).toEqual(['20260115', '20260116']);
 });
 
+it('makes a manual backup when the run is asked for', async () => {
+    expect(await runJob('backup', { now: new Date(2026, 1, 2, 4, 5, 6), manual: true, log })).toBe('ran');
+    expect(fs.readdirSync(path.join(t.dir, 'backups', '20260202'))).toEqual(['040506_manual']);
+});
+
 it('makes a manual backup whatever exists, and one does not count as automatic', async () => {
     expect(payload(await backup('manual')).type).toBe('manual');
     await backup('automatic', new Date(2026, 0, 15, 3, 0, 8));

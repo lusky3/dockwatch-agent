@@ -4,7 +4,9 @@ const { readJsonFile } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
-const { inOrder, stopContainer, startContainer } = require('../utils/containerActions');
+const {
+    inOrder, stopContainer, startContainer, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+} = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
 // Endpoints whose upstream result is Docker CLI output run the CLI, so their
@@ -53,7 +55,6 @@ const refs = (value) => {
 const pulls = new Map();
 
 const parse = (json) => JSON.parse(json);
-const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
 
 // --- Read ---
 
@@ -110,19 +111,8 @@ const getPermissions = handle(() => runStrict(['ps', '--quiet']).then(() => 'tru
 
 // --- Orphans and unused ---
 
-/** Short IDs of the images behind any container. Throws if they cannot be listed. */
-async function usedImages() {
-    const ids = words(await runStrict(['ps', '--all', '--quiet', '--no-trunc']));
-    if (!ids.length) return new Set();
-    return new Set(parse(await runJson(['inspect', ...ids])).map((c) => shortId(c.Image)));
-}
-
 // Upstream means dangling images here, not containers
-const getOrphansContainers = handle(async () => {
-    const used = await usedImages();
-    const dangling = parse(await runJson(['images', '-f', 'dangling=true']));
-    return JSON.stringify(dangling.filter((image) => !used.has(shortId(image.ID))));
-});
+const getOrphansContainers = handle(async () => JSON.stringify(await orphanImages()));
 
 // Upstream means images no container uses
 const getUnusedContainers = handle(async () => {
@@ -133,17 +123,9 @@ const getUnusedContainers = handle(async () => {
         .map(({ ID, Repository, Tag }) => ({ ID, Repository, Tag })));
 });
 
-const getOrphansNetworks = handle(async () => {
-    const orphans = [];
-    for (const network of parse(await runJson(['network', 'ls']))) {
-        if (['bridge', 'host', 'none'].includes(network.Name)) continue;
-        const [inspect] = parse(await runJson(['network', 'inspect', network.ID]));
-        if (inspect && Object.keys(inspect.Containers || {}).length === 0) orphans.push(network);
-    }
-    return JSON.stringify(orphans);
-});
+const getOrphansNetworks = handle(async () => JSON.stringify(await orphanNetworks()));
 
-const getOrphansVolumes = handle(() => runJson(['volume', 'ls', '-f', 'dangling=true']));
+const getOrphansVolumes = handle(() => orphanVolumes());
 
 // --- Container actions ---
 

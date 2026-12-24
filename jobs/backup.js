@@ -61,7 +61,7 @@ async function write(dateDir, name) {
     }
 }
 
-async function run({ now, log }, type = 'automatic') {
+async function run({ now, log, manual }, type = manual ? 'manual' : 'automatic') {
     const date = `${now.getFullYear()}${stamp([now.getMonth() + 1, now.getDate()])}`;
     const dateDir = path.join(CONFIG_DIR, 'backups', date);
     const name = `${stamp([now.getHours(), now.getMinutes(), now.getSeconds()])}_${type}`;

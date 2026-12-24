@@ -135,7 +135,7 @@ describe('server', () => {
     });
 
     it('says so for a task it cannot run', async () => {
-        expect(await task('backup')).toBe("Task 'backup' is not supported by dockwatch-agent");
+        expect(await task('security')).toBe("Task 'security' is not supported by dockwatch-agent");
         expect((await t.post('/api/server/task/run', {})).status).toBe(400);
     });
 

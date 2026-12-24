@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const getDb = require('../utils/database');
 const { truthy } = require('../middleware/params');
+const { appendLog } = require('../utils/logger');
 
 // Result shapes follow upstream's api/database/endpoints.php: lists are objects
 // keyed by id, except groups and links.
@@ -227,11 +228,24 @@ const settingValue = (v) => {
     return typeof v === 'object' ? JSON.stringify(v) : String(v);
 };
 
+// Accepted, so that saving still works, but nothing acts on it
+function reportUnsupported(entries) {
+    if (!entries.some(([key, value]) => key === 'securityEnabled' && truthy(settingValue(value)))) return;
+    const message = 'securityEnabled is saved as on, but dockwatch-agent does not run security scans';
+    console.log(message);
+    try {
+        appendLog('api/settings', message);
+    } catch (error) {
+        console.error(`Cannot write the settings log: ${error.message}`);
+    }
+}
+
 function saveSettings(entries) {
     const upsert = getDb().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
     getDb().transaction(() => {
         for (const [key, value] of entries) upsert.run(key, settingValue(value));
     })();
+    reportUnsupported(entries);
     return settings();
 }
 

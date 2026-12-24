@@ -838,7 +838,7 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 
 ??? abstract "task/run"
     Endpoint: `/api/server/task/run`<br>
-    Usage: Run a task. Supported: `processList`, `pullFile`, `stateFile`, `dependencyFile`, `containersList`, `overviewStats`, `metrics`. Anything else returns a "not supported" result.
+    Usage: Run a task. Supported: `processList`, `pullFile`, `stateFile`, `dependencyFile`, `containersList`, `overviewStats`, `metrics`, which return data, and the jobs `state`, `health`, `housekeeper`, `pulls`, `prune`, `stats`, `commands`, `backup`, which are started in the background unless disabled or already running. Anything else returns a "not supported" result.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |

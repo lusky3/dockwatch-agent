@@ -76,7 +76,10 @@ function logger(name) {
     };
 }
 
-const context = (name, { now = new Date(), settings = getSettings(), log = logger(name) } = {}) => ({ now, settings, log });
+/** `manual` is only there for a run asked for, not scheduled. */
+const context = (name, { now = new Date(), settings = getSettings(), log = logger(name), manual } = {}) => ({
+    now, settings, log, ...(manual && { manual }),
+});
 
 const isDisabled = (job, settings) => Boolean(job.disabledKey) && !['', '0'].includes(settings[job.disabledKey] ?? '');
 

@@ -227,10 +227,46 @@ async function restartWithDependencies(name) {
     return results;
 }
 
+// --- Orphans, for the API and the prune job ---
+
+const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
+
+/** Short IDs of the images behind any container. Throws if they cannot be listed. */
+async function usedImages() {
+    const ids = (await runStrict(['ps', '--all', '--quiet', '--no-trunc'])).split(/\s+/).filter(Boolean);
+    if (!ids.length) return new Set();
+    return new Set(JSON.parse(await runJson(['inspect', ...ids])).map((c) => shortId(c.Image)));
+}
+
+/** Dangling images that no container uses. */
+async function orphanImages() {
+    const used = await usedImages();
+    const dangling = JSON.parse(await runJson(['images', '-f', 'dangling=true']));
+    return dangling.filter((image) => !used.has(shortId(image.ID)));
+}
+
+/** Networks of the user's own without containers. */
+async function orphanNetworks() {
+    const orphans = [];
+    for (const network of JSON.parse(await runJson(['network', 'ls']))) {
+        if (['bridge', 'host', 'none'].includes(network.Name)) continue;
+        const [inspect] = JSON.parse(await runJson(['network', 'inspect', network.ID]));
+        if (inspect && Object.keys(inspect.Containers || {}).length === 0) orphans.push(network);
+    }
+    return orphans;
+}
+
+/** `docker volume ls` of the unused volumes, as a JSON array string. */
+function orphanVolumes({ unnamedOnly = false } = {}) {
+    // Docker labels the volumes it named itself
+    const filter = unnamedOnly ? ['-f', 'label=com.docker.volume.anonymous'] : [];
+    return runJson(['volume', 'ls', '-f', 'dangling=true', ...filter]);
+}
+
 // For testing
 const _setRetryDelay = (ms) => { retryDelayMs = ms; };
 
 module.exports = {
-    SUFFIX, findParent, isUp, _setRetryDelay,
+    SUFFIX, findParent, isUp, _setRetryDelay, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
     ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
 };

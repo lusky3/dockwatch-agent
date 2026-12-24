@@ -137,6 +137,10 @@ const active = new Set();
 /** The names being replaced now, which come and go in Docker's list. */
 const replacing = () => new Set(active);
 
+let updates = 0;
+/** Whether replaceContainer() is running. It pulls before any name is in replacing(). */
+const updating = () => updates > 0;
+
 /** Runs fn with the names marked as being replaced. */
 async function whileReplacing(names, fn) {
     for (const name of names) active.add(name);
@@ -475,10 +479,13 @@ async function replace(name, log) {
  * @returns {Promise<{status: 'updated'|'unchanged'|'failed', reason?: string, preVersion?: string, postVersion?: string}>}
  */
 async function replaceContainer(name, { log = console.log } = {}) {
+    updates += 1;
     try {
         return await inOrder(assertRef(name), () => replace(name, log));
     } catch (error) {
         return { status: 'failed', reason: reasonOf(error) };
+    } finally {
+        updates -= 1;
     }
 }
 
@@ -553,4 +560,4 @@ const _setDelay = (upMs, createMs = ACTION_TIMEOUT_MS) => {
     createTimeoutMs = createMs;
 };
 
-module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, unfinished, replacing, updateBlocker, reasonOf, _setDelay };
+module.exports = { SUFFIX, replaceContainer, recover, stopBlocker, unfinished, replacing, updating, updateBlocker, reasonOf, _setDelay };
