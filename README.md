@@ -145,7 +145,7 @@ The agent implements the standard Dockwatch API. Key categories include:
 - `/api/stats/*` — Per-container resource usage, aggregate metrics, and system overview.
 - `/api/database/*` — Settings, container config, groups, notification platforms/triggers/links, and server management.
 - `/api/file/*` — JSON config files (health, commands, dependency, metrics, pull, sse, state, stats).
-- `/api/notification/*` — Answers that the agent sends no notifications.
+- `/api/notification/*` — Sends a test notification to one link.
 
 Endpoints can also be called as `/api/?request=<endpoint>`, which is what a primary does.
 

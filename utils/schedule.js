@@ -2,6 +2,7 @@
 const { Cron } = require('croner');
 const { getSettings } = require('./settings');
 const { appendLog } = require('./logger');
+const { notify } = require('./notify');
 
 const MINUTE_MS = 60_000;
 
@@ -84,11 +85,20 @@ function blocked(job, settings) {
     return running.has(job.name) ? 'running' : null;
 }
 
-/** Never rejects. */
+/** Sends what a job returned. Never rejects. */
+async function send(result, log) {
+    try {
+        for (const { trigger, payload } of result?.notifications ?? []) await notify(trigger, payload);
+    } catch (error) {
+        log(`notifications not sent: ${error?.message ?? error}`);
+    }
+}
+
+/** Never rejects. Delivery is not waited for, so a slow endpoint cannot hold the job. */
 async function execute(job, ctx) {
     running.add(job.name);
     try {
-        await job.run(ctx);
+        send(await job.run(ctx), ctx.log);
         return 'ran';
     } catch (error) {
         ctx.log(`failed: ${error?.message ?? error}`);
