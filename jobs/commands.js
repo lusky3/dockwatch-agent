@@ -103,7 +103,8 @@ async function execute(entry, log) {
         if (answer.code !== 200) return log(`${what}: ${answer.code}: ${answer.error}`);
         const { result } = answer.response;
         const size = (typeof result === 'string' ? result : JSON.stringify(result))?.length ?? 0;
-        log(`${what}: ok, ${size} characters (output withheld)`);
+        // Docker's own failures come back this way too, as error text
+        log(`${what}: answered, ${size} characters (output withheld)`);
     };
     return removesNetworks(entry) ? unlessUpdating(send, (reason) => log(`${what} not run: ${reason}`)) : send();
 }

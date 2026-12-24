@@ -8,13 +8,12 @@ let pruning = null;
 /** Whether an update is running. */
 const updating = () => updates > 0;
 
-async function noPrune() {
-    while (pruning) await pruning;
-}
+// Each waits in its own body: behind an await of a helper, a second waiter
+// would get past the check before the first had claimed
 
 /** Runs fn once no prune is running, and holds prunes off until it is done. */
 async function whileUpdating(fn) {
-    await noPrune();
+    while (pruning) await pruning;
     updates += 1;
     try {
         return await fn();
@@ -28,7 +27,7 @@ async function whileUpdating(fn) {
  * ask updating() first.
  */
 async function whilePruning(fn) {
-    await noPrune();
+    while (pruning) await pruning;
     let release;
     pruning = new Promise((resolve) => { release = resolve; });
     try {

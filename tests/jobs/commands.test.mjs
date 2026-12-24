@@ -104,10 +104,10 @@ it.each(['up -d', 'down', 'pull', 'up -d --force-recreate'])('runs a compose com
 describe('the log', () => {
     const SECRET = 'PASSWORD=hunter2';
 
-    it('holds the outcome and size of a result, not the result', async () => {
+    it('holds the size of an answer, not the answer', async () => {
         t.docker(() => ({ stdout: lines({ Env: [SECRET] }) }));
         await job({ a: command({ command: 'docker/container/inspect' }) });
-        expect(logged()).toMatch(/docker\/container\/inspect web: ok, \d+ characters \(output withheld\)/);
+        expect(logged()).toMatch(/docker\/container\/inspect web: answered, \d+ characters \(output withheld\)/);
         expect(logged()).not.toContain('hunter2');
     });
 
@@ -147,7 +147,7 @@ describe('a network command that removes', () => {
             return {};
         });
         const seen = [];
-        log.mockImplementation((message) => { if (message.includes('ok,')) seen.push(t.args().length); });
+        log.mockImplementation((message) => { if (message.includes('answered,')) seen.push(t.args().length); });
         await network('prune -f');
         await started;
         log.mockReset();
