@@ -20,7 +20,7 @@ const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
 // --- Schedules ---
 
-const minutesToCheck = minuteTracker();
+let minutesToCheck = minuteTracker();
 const reported = new Set();
 
 /** Whether the expression matched one of the minutes. An invalid one never does, and is logged once. */
@@ -198,7 +198,7 @@ async function run({ now, settings, log }) {
 
 // For testing: as after a start
 const _reset = () => {
-    lastRun = null;
+    minutesToCheck = minuteTracker();
     reported.clear();
 };
 
