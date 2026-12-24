@@ -54,9 +54,10 @@ function purgeGroup(group) {
 }
 
 function appendLog(name, message) {
-    ensureDir();
-    const line = `[${new Date().toISOString()}] ${message}\n`;
-    fs.appendFileSync(getLogPath(name), line, 'utf8');
+    const fp = getLogPath(name);
+    // Also makes the directory of a grouped log
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.appendFileSync(fp, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
 }
 
 module.exports = { readLog, logExists, deleteLog, purgeGroup, appendLog };

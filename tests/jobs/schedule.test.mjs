@@ -21,7 +21,7 @@ const deferred = () => {
     return { promise, resolve };
 };
 const flush = () => new Promise((r) => setImmediate(r));
-const logOf = (name) => fs.readFileSync(path.join(t.dir, 'logs', `cron-${name}.log`), 'utf8');
+const logOf = (name) => fs.readFileSync(path.join(t.dir, 'logs', 'crons', `${name}.log`), 'utf8');
 
 let quiet;
 beforeEach(() => { quiet = vi.spyOn(console, 'log').mockImplementation(() => {}); });

@@ -10,6 +10,7 @@ const params = require('./middleware/params');
 const redactUrl = require('./utils/redactUrl');
 const getDb = require('./utils/database');
 const schedule = require('./utils/schedule');
+require('./jobs');
 
 const app = express();
 const PORT = process.env.PORT || 9999;

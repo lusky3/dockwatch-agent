@@ -58,7 +58,7 @@ function logger(name) {
     return (message) => {
         console.log(`[cron-${name}] ${message}`);
         try {
-            appendLog(`cron-${name}`, message);
+            appendLog(`crons/${name}`, message);
         } catch (error) {
             console.error(`Cannot write the cron-${name} log: ${error.message}`);
         }
