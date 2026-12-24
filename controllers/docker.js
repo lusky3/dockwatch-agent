@@ -1,5 +1,5 @@
 const getDocker = require('../utils/docker');
-const { run, runStreams, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
+const { run, runStreams, runStrict, runJson, dockerStats, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
 const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
@@ -13,7 +13,6 @@ const { truthy } = require('../middleware/params');
 
 const ACTION_TIMEOUT_MS = 150_000;
 const LONG_TIMEOUT_MS = 15 * 60_000;
-const STATS_TIMEOUT_MS = 60_000;
 
 const send = (res, result) => res.json({ code: 200, response: { result } });
 
@@ -64,7 +63,7 @@ const getProcessList = handle((params) => {
     return runJson(['ps', '--all', '--no-trunc', '--size=false']);
 });
 
-const getStats = handle(() => runJson(['stats', '--all', '--no-trunc', '--no-stream'], { timeoutMs: STATS_TIMEOUT_MS }));
+const getStats = handle(() => dockerStats());
 
 const getContainerInspect = handle((params) => {
     const names = refs(need(params, 'name'));

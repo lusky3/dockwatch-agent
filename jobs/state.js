@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const getDb = require('../utils/database');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
-const { getExpandedProcessList, clearCache } = require('../utils/processList');
+const { getExpandedProcessList } = require('../utils/processList');
 const { getContainerRow } = require('../utils/settings');
 
 // An update sets the old container aside under this name until it succeeds
@@ -69,9 +69,8 @@ async function run({ settings, log }) {
     const stored = readJsonFile('state');
     const previous = (Array.isArray(stored) ? stored : []).filter((c) => c?.Names && isVisible(c));
 
-    clearCache();
-    // Rejects when Docker cannot be asked, so nothing below sees a partial host
-    const current = (await getExpandedProcessList()).filter(isVisible);
+    // Fresh, and rejects rather than answer in part, so nothing below sees a partial host
+    const current = (await getExpandedProcessList({ strict: true })).filter(isVisible);
     // As upstream: an empty list neither replaces the file nor reports removals
     if (!current.length) {
         log('no containers listed, state not updated');

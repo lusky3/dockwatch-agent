@@ -1,13 +1,12 @@
 const { readJsonFile, writeJsonFile, FILES } = require('../utils/fileStore');
 const { getExpandedProcessList } = require('../utils/processList');
-const { runStrict, toJsonArray } = require('../utils/dockerCli');
+const { dockerStats } = require('../utils/dockerCli');
 
 // Upstream fills these from crons. The agent has none, so it answers live and
 // keeps the stored file for when docker is unavailable.
 const LIVE = {
     state: getExpandedProcessList,
-    stats: async () => JSON.parse(toJsonArray(await runStrict(
-        ['stats', '--all', '--no-trunc', '--no-stream', '--format', '{{json .}}'], { timeoutMs: 60_000 }))),
+    stats: async () => JSON.parse(await dockerStats({ strict: true })),
 };
 
 async function read(name) {

@@ -66,6 +66,37 @@ describe('state file', () => {
         expect(getContainerRows()).toEqual([]);
     });
 
+    const DAEMON_ERROR = 'error during connect: Get "http://docker": EOF';
+    const SOCKET_GONE = 'dial unix /var/run/docker.sock: connect: no such file or directory';
+    /** The host, but `command` prints its first row and then fails. */
+    const partial = (command, stderr, ...containers) => (args) => {
+        const answer = host(...containers)(args);
+        return args[0] === command ? { code: 1, stdout: `${answer.stdout.split('\n')[0]}\n`, stderr } : answer;
+    };
+
+    it.each([
+        ['inspect', DAEMON_ERROR],
+        ['stats', DAEMON_ERROR],
+        ['inspect', SOCKET_GONE],
+        ['stats', `Error response from daemon: No such container: x\n${DAEMON_ERROR}`],
+        ['inspect', ''],
+    ])('rejects and keeps the file when docker %s fails part way with %j', async (command, stderr) => {
+        previous(container('web'), container('db'));
+        const before = fs.readFileSync(stateFile());
+        t.docker(partial(command, stderr, container('web'), container('db')));
+        await expect(job()).rejects.toThrow();
+        expect(fs.readFileSync(stateFile())).toEqual(before);
+    });
+
+    it.each([
+        ['inspect', 'Error: No such object: 111'],
+        ['stats', 'Error response from daemon: No such container: 111'],
+    ])('tolerates a container that vanished before docker %s', async (command, stderr) => {
+        t.docker(partial(command, stderr, container('web'), container('gone')));
+        await job();
+        expect(t.fileStore.readJsonFile('state').map((c) => c.Names)).toEqual(['web', 'gone']);
+    });
+
     it('keeps the file and reports nothing when the list is empty, as upstream', async () => {
         previous(container('web'));
         const before = fs.readFileSync(stateFile());

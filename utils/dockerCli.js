@@ -46,18 +46,35 @@ function toJsonArray(stdout) {
     return `[${lines.join(',')}]`;
 }
 
+// What docker says of an item that has gone. Not a bare "no such": a missing
+// socket is "no such file or directory".
+const GONE = /no such (object|container|image)/i;
+
+const onlyGone = (stderr) => {
+    const errors = stderr.split('\n').filter((line) => line.trim());
+    return errors.length > 0 && errors.every((line) => GONE.test(line));
+};
+
 /**
  * Run with `--format '{{json .}}'` and return the lines as a JSON array string.
  * A command that fails with no rows rejects, so that it is not read as "none";
- * an item that has gone does not fail the others.
+ * an item that has gone does not fail the others. With `strict`, rows do not
+ * excuse a failure: every error must be about an item that has gone.
  */
-async function runJson(args, opts) {
+async function runJson(args, { strict = false, ...opts } = {}) {
     const { ok, stdout, stderr } = await exec([...args, '--format', '{{json .}}'], opts);
     const json = toJsonArray(stdout);
     // "No such ..." is an answer: the item is not there
-    if (!ok && json === '[]' && !/no such/i.test(stderr)) throw new Error(stderr.trim() || 'docker command failed');
+    const failed = strict ? !onlyGone(stderr) : json === '[]' && !/no such/i.test(stderr);
+    if (!ok && failed) throw new Error(stderr.trim() || 'docker command failed');
     return json;
 }
+
+const STATS_ARGS = ['stats', '--all', '--no-trunc', '--no-stream'];
+const STATS_TIMEOUT_MS = 60_000;
+
+/** One `docker stats` sample of every container, as runJson() returns it. */
+const dockerStats = (opts) => runJson(STATS_ARGS, { timeoutMs: STATS_TIMEOUT_MS, ...opts });
 
 /** Refuse anything the CLI would read as an option. */
 function assertRef(value) {
@@ -70,4 +87,4 @@ function assertRef(value) {
 // For testing: inject a fake execFile; no argument restores the real one
 const _setExec = (fn) => { _exec = fn || childProcess.execFile; };
 
-module.exports = { run, runStreams, runStrict, runJson, toJsonArray, assertRef, _setExec };
+module.exports = { run, runStreams, runStrict, runJson, dockerStats, toJsonArray, assertRef, _setExec };
