@@ -14,7 +14,7 @@ const container = (char, name, networkMode = 'bridge') => ({ Id: id(char), Name:
 
 /** A host that lists and inspects the given containers. */
 const host = (...containers) => (args) => {
-    if (args[0] === 'ps') return { stdout: containers.map((c) => `${c.Id}\n`).join('') };
+    if (args[0] === 'ps') return { stdout: containers.map((c) => `${c.Id} ${c.Name.slice(1)}\n`).join('') };
     if (args[0] === 'inspect') return { stdout: lines(...containers) };
     return { stdout: `${args.at(-1)}\n` };
 };
@@ -44,7 +44,7 @@ describe('refreshDependencies', () => {
         t.fileStore.writeJsonFile('dependency', { vpn: { id: 'x', containers: ['y'] } });
         expect(await actions.refreshDependencies()).toEqual({});
         expect(t.fileStore.readJsonFile('dependency')).toEqual({});
-        expect(t.args()).toEqual([['ps', '--all', '--quiet', '--no-trunc']]);
+        expect(t.args()).toEqual([['ps', '--all', '--no-trunc', '--format', '{{.ID}} {{.Names}}']]);
     });
 
     it.each(['ps', 'inspect'])('keeps the file when docker %s fails', async (failing) => {
@@ -53,6 +53,63 @@ describe('refreshDependencies', () => {
         t.docker((args) => (args[0] === failing ? { code: 1, stderr: 'Cannot connect to the Docker daemon' } : host(...VPN)(args)));
         await expect(actions.refreshDependencies()).rejects.toThrow('Cannot connect');
         expect(t.fileStore.readJsonFile('dependency')).toEqual(file);
+    });
+});
+
+describe('refreshDependencies with a previous file', () => {
+    const previous = (file) => t.fileStore.writeJsonFile('dependency', file);
+    const gone = `container:${id('f')}`;
+
+    it('moves dependents to the new ID of a recreated parent, merged with live ones', async () => {
+        previous({ vpn: { id: id('f'), containers: ['old'] } });
+        t.docker(host(container('a', 'vpn'), container('b', 'old', gone), container('c', 'new', 'container:vpn')));
+        const map = await actions.refreshDependencies();
+        expect(map).toEqual({ vpn: { id: id('a'), containers: ['old', 'new'] } });
+        expect(t.fileStore.readJsonFile('dependency')).toEqual(map);
+    });
+
+    it('keeps the old id while the parent is absent', async () => {
+        previous({ vpn: { id: id('f'), containers: ['old'] } });
+        t.docker(host(container('b', 'old', gone)));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('f'), containers: ['old'] } });
+    });
+
+    it('drops dependents that are gone, have moved or left the network', async () => {
+        previous({ vpn: { id: id('f'), containers: ['removed', 'moved', 'bridged'] } });
+        t.docker(host(container('a', 'vpn'), container('e', 'other'),
+            container('b', 'moved', 'container:other'), container('c', 'bridged')));
+        expect(await actions.refreshDependencies()).toEqual({ other: { id: id('e'), containers: ['moved'] } });
+    });
+
+    it('never lists a name under two parents', async () => {
+        previous({ one: { id: id('1'), containers: ['dep', 'dep'] }, two: { id: id('2'), containers: ['dep'] } });
+        t.docker(host(container('b', 'dep', gone)));
+        expect(await actions.refreshDependencies()).toEqual({ one: { id: id('1'), containers: ['dep'] } });
+    });
+
+    it.each([[[]], ['not json'], ['null'], [{ vpn: null }], [{ vpn: { id: 'x', containers: 'dep' } }]])(
+        'ignores a previous file of %j', async (file) => {
+            previous(file);
+            t.docker(host(container('b', 'dep', gone)));
+            expect(await actions.refreshDependencies()).toEqual({});
+        });
+
+    it('keeps entries for listed containers that inspect returned no row for', async () => {
+        previous({ vpn: { id: id('a'), containers: ['dep'] } });
+        const all = [container('a', 'vpn'), container('b', 'dep', 'container:vpn'),
+            container('c', 'seen', `container:${id('a')}`)];
+        t.docker((args) => (args[0] === 'inspect'
+            ? { code: 1, stdout: lines(all[2]), stderr: 'context deadline exceeded' }
+            : host(...all)(args)));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('a'), containers: ['dep', 'seen'] } });
+    });
+
+    it('matches a short id that only one container starts with', async () => {
+        const twins = [{ ...container('1', 'x'), Id: `${'9'.repeat(12)}${'1'.repeat(52)}` },
+            { ...container('2', 'y'), Id: `${'9'.repeat(12)}${'2'.repeat(52)}` }];
+        t.docker(host(container('a', 'vpn'), container('b', 'short', `container:${'a'.repeat(12)}`),
+            ...twins, container('c', 'unclear', `container:${'9'.repeat(12)}`)));
+        expect(await actions.refreshDependencies()).toEqual({ vpn: { id: id('a'), containers: ['short'] } });
     });
 });
 
@@ -81,6 +138,31 @@ describe('restartWithDependencies', () => {
         expect(changes()).toEqual([]);
         release();
         await Promise.all([held, restart]);
+        expect(changes()).toEqual(['stop plain', 'start plain']);
+    });
+
+    it('reports every restart', async () => {
+        t.docker(host(...VPN));
+        expect(await actions.restartWithDependencies('vpn')).toEqual(
+            ['vpn', 'by-id', 'by-name'].map((name) => ({ name, ok: true, error: null })));
+    });
+
+    it('carries on past failures and reports them', async () => {
+        t.docker((args) => {
+            if (args[1] === 'start' && ['vpn', 'by-id'].includes(args.at(-1))) return { code: 1, stderr: `cannot start ${args.at(-1)}\n` };
+            return host(...VPN)(args);
+        });
+        expect(await actions.restartWithDependencies('vpn')).toEqual([
+            { name: 'vpn', ok: false, error: 'cannot start vpn' },
+            { name: 'by-id', ok: false, error: 'cannot start by-id' },
+            { name: 'by-name', ok: true, error: null },
+        ]);
+        expect(changes()).toEqual(['stop vpn', 'start vpn', 'stop by-id', 'start by-id', 'stop by-name', 'start by-name']);
+    });
+
+    it('still starts a container whose stop failed, and reports it', async () => {
+        t.docker((args) => (args[1] === 'stop' ? { code: 1, stderr: 'no stop' } : host(...VPN)(args)));
+        expect(await actions.restartWithDependencies('plain')).toEqual([{ name: 'plain', ok: false, error: 'no stop' }]);
         expect(changes()).toEqual(['stop plain', 'start plain']);
     });
 

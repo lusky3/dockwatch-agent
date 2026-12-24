@@ -3,8 +3,8 @@
 const crypto = require('node:crypto');
 const getDocker = require('./docker');
 const getDb = require('./database');
-const { run, runStrict, runJson, assertRef } = require('./dockerCli');
-const { writeJsonFile } = require('./fileStore');
+const { run, runStreams, runStrict, runJson, assertRef } = require('./dockerCli');
+const { readJsonFile, writeJsonFile } = require('./fileStore');
 const { clearCache } = require('./processList');
 const buildCreatePayload = require('./createPayload');
 const { truthy } = require('../middleware/params');
@@ -25,7 +25,8 @@ function inOrder(name, fn) {
     return next;
 }
 
-function stopContainer(name) {
+/** The `docker` arguments and timeout that stop `name`, honouring its shutdown delay. */
+function stopCommand(name) {
     const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM containers WHERE hash = ?').get(md5(name));
     const args = ['container', 'stop'];
     let timeoutMs = ACTION_TIMEOUT_MS;
@@ -34,10 +35,14 @@ function stopContainer(name) {
         args.push('-t', String(seconds));
         timeoutMs = Math.max(timeoutMs, (seconds + 30) * 1000);
     }
-    return run([...args, name], { timeoutMs });
+    return { args: [...args, name], timeoutMs };
 }
 
-const startContainer = (name) => run(['container', 'start', name], { timeoutMs: ACTION_TIMEOUT_MS });
+const startCommand = (name) => ({ args: ['container', 'start', name], timeoutMs: ACTION_TIMEOUT_MS });
+
+const output = ({ args, timeoutMs }) => run(args, { timeoutMs });
+const stopContainer = (name) => output(stopCommand(name));
+const startContainer = (name) => output(startCommand(name));
 
 /**
  * Creates a container from inspect data without starting it. Not queued.
@@ -54,44 +59,102 @@ async function createFromInspect(inspect, dependencyFile) {
     }
 }
 
+/** The parents in the dependency file. Others write it too, so any shape is possible. */
+function previousParents() {
+    const file = readJsonFile('dependency');
+    return Object.entries(file && typeof file === 'object' ? file : {})
+        .filter(([, parent]) => Array.isArray(parent?.containers));
+}
+
+/** The container a `container:<ref>` network mode means, by ID, name or unique short ID. */
+function findParent(ref, listed) {
+    const exact = listed.find((c) => c.id === ref) || listed.find((c) => c.name === ref);
+    if (exact || !/^[0-9a-f]{12,}$/.test(ref)) return exact;
+    const matches = listed.filter((c) => c.id.startsWith(ref));
+    return matches.length === 1 ? matches[0] : undefined;
+}
+
 /**
  * Rebuilds the dependency file: which containers use another's network. A
- * dependent whose parent is gone is left out. Rejects, keeping the file, if
+ * dependent whose parent cannot be found (removed, or recreated under a new ID)
+ * stays under the parent the file had for it. Rejects, keeping the file, if
  * Docker cannot be asked.
  */
 async function refreshDependencies() {
-    const ids = (await runStrict(['ps', '--all', '--quiet', '--no-trunc'])).split(/\s+/).filter(Boolean);
-    const containers = ids.length ? JSON.parse(await runJson(['inspect', ...ids])) : [];
-    const nameOf = (c) => c.Name.replace(/^\//, '');
-    // NetworkMode names the parent by id or by name
-    const byRef = new Map(containers.flatMap((c) => [[c.Id, c], [nameOf(c), c]]));
+    const listed = (await runStrict(['ps', '--all', '--no-trunc', '--format', '{{.ID}} {{.Names}}']))
+        .split('\n').filter(Boolean)
+        .map((line) => {
+            const [id, names = ''] = line.split(' ');
+            // Legacy links add `other/alias` names
+            return { id, name: names.split(',').find((n) => !n.includes('/')) };
+        });
+    const rows = listed.length ? JSON.parse(await runJson(['inspect', ...listed.map((c) => c.id)])) : [];
+    const rowById = new Map(rows.map((row) => [row.Id, row]));
+    const previous = previousParents();
 
-    const dependencies = {};
-    for (const container of containers) {
-        const mode = String(container.HostConfig?.NetworkMode || '');
-        const parent = mode.startsWith('container:') && byRef.get(mode.slice('container:'.length));
-        if (!parent) continue;
-        dependencies[nameOf(parent)] ??= { id: parent.Id, containers: [] };
-        dependencies[nameOf(parent)].containers.push(nameOf(container));
+    const parents = new Map();
+    const link = (parent, id, dependent) => {
+        if (!parents.has(parent)) parents.set(parent, { id, containers: [] });
+        parents.get(parent).containers.push(dependent);
+    };
+    const keep = (dependent) => {
+        const [name, old] = previous.find(([, parent]) => parent.containers.includes(dependent)) || [];
+        const id = listed.find((c) => c.name === name)?.id ?? old?.id;
+        if (id) link(name, id, dependent);
+    };
+
+    for (const { id, name } of listed) {
+        const row = rowById.get(id);
+        // Nothing is known of it, so nothing is changed
+        if (!row) {
+            keep(name);
+            continue;
+        }
+        const mode = String(row.HostConfig?.NetworkMode || '');
+        if (!mode.startsWith('container:')) continue;
+        const parent = findParent(mode.slice('container:'.length), listed);
+        if (parent) link(parent.name, parent.id, name);
+        else keep(name);
     }
+
+    const dependencies = Object.fromEntries(parents);
     writeJsonFile('dependency', dependencies);
     return dependencies;
 }
 
-/** Restarts a container, then those using its network. Queues each, so do not call it from inOrder(). */
+/** Runs one command; returns why it failed, or null. */
+async function failureOf(command, name) {
+    try {
+        const { args, timeoutMs } = command(name);
+        const { ok, stderr } = await runStreams(args, { timeoutMs });
+        return ok ? null : stderr.trim() || 'docker command failed';
+    } catch (error) {
+        return error.message;
+    }
+}
+
+/**
+ * Restarts a container, then those using its network, carrying on past failures.
+ * Queues each, so do not call it from inOrder().
+ * @returns {Promise<{name: string, ok: boolean, error: string|null}[]>}
+ */
 async function restartWithDependencies(name) {
     assertRef(name);
     const dependencies = await refreshDependencies();
+    const results = [];
     try {
         for (const target of [name, ...(dependencies[name]?.containers || [])]) {
-            await inOrder(target, async () => {
-                await stopContainer(target);
-                await startContainer(target);
-            });
+            const errors = await inOrder(target, async () => [
+                await failureOf(stopCommand, target),
+                await failureOf(startCommand, target),
+            ]);
+            const error = errors.filter(Boolean).join('; ') || null;
+            results.push({ name: target, ok: !error, error });
         }
     } finally {
         clearCache();
     }
+    return results;
 }
 
 module.exports = {
