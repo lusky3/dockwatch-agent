@@ -5,11 +5,11 @@ const { report } = require('../utils/attention');
 const pending = require('../utils/pending');
 const { clearCache } = require('../utils/processList');
 const { whileUpdating } = require('../utils/pruneLock');
-const { leaveDown } = require('../jobs/update');
+const { leaveDown, leaveAllDown } = require('../jobs/update');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
 const {
-    inOrder, inOrderOf, stopContainer, stopToRestart, startContainer, createContainer, removeLateCreate, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+    inOrder, inOrderOf, stopContainer, startContainer, forgetUnanswered, createContainer, removeLateCreate, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
 } = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
@@ -143,18 +143,13 @@ function dependenciesOf(name) {
 
 /**
  * Runs fn, which takes a container down, in its turn. The agent does not start it again
- * after that, whatever restart or update it has yet to finish.
+ * after that, whatever update it has yet to undo.
  */
-function toStayDown(ref, fn) {
-    // Also at once, as the turn can take minutes to come
-    pending.drop(ref);
-    return inOrderOf(ref, (name) => {
-        pending.drop(ref);
-        // The start of an ID too, for when Docker cannot say which container that is
-        leaveDown((entry) => entry.name === name || (/^[0-9a-f]+$/.test(ref) && entry.id.startsWith(ref)));
-        return fn();
-    });
-}
+const toStayDown = (ref, fn) => inOrderOf(ref, (name, isKnown) => {
+    forgetUnanswered(ref);
+    leaveDown(name, isKnown);
+    return fn();
+});
 
 /**
  * Run the steps for a container and, when asked, for the containers that depend
@@ -186,7 +181,7 @@ const containerAction = (steps, heading, inTurn = inOrderOf) => mutate(async (pa
 // The headings, typos included, are upstream's
 const postContainerStart = containerAction([['start', startContainer]], 'starting dependenices...');
 const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...', toStayDown);
-const postContainerRestart = containerAction([['stop', stopToRestart], ['start', startContainer]], 'restarting dependencies...');
+const postContainerRestart = containerAction([['stop', stopContainer], ['start', startContainer]], 'restarting dependencies...');
 
 const postContainerKill = mutate((params) => {
     const name = ref(params, 'name');
@@ -352,10 +347,7 @@ const getComposeCommand = mutate((params) => {
     const name = ref(params, 'name');
     const command = split(need(params, 'params'));
     // Which containers it is for cannot be told
-    if ([...command, name].some((word) => TAKES_DOWN.includes(word))) {
-        pending.dropAll();
-        leaveDown(() => true);
-    }
+    if ([...command, name].some((word) => TAKES_DOWN.includes(word))) leaveAllDown();
     return run(['compose', ...command, name], { timeoutMs: LONG_TIMEOUT_MS });
 });
 

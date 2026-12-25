@@ -1,71 +1,52 @@
-// Finishes a restart of the agent's own that Docker gave no answer to, and the undoing of
-// an update. It is no job of the scheduler: no setting turns it off, as a container can be
-// down until then. Nothing else is ever started here.
+// Looks for containers that a stop or start without an answer has left down, which is only
+// reported, and retries the undoing of an update. It is no job of the scheduler: no setting
+// turns it off, as a container can be down until then.
 const { alert } = require('../utils/attention');
-const { inOrder, findContainer, attachedTo, refreshDependencies, ACTION_TIMEOUT_MS } = require('../utils/containerActions');
-const { runStreams } = require('../utils/dockerCli');
-const pending = require('../utils/pending');
+const { inOrder, findContainer, unanswered, LATE_STOP_MS } = require('../utils/containerActions');
 const { clearCache } = require('../utils/processList');
 const { recover, unfinished } = require('./update');
 
-const FINISH_MS = 15_000;
+const CHECK_MS = 15_000;
 const RECOVER_MS = 60_000;
 
-/** Those on the network of a container lose it when that is started again. They are only reported. */
-async function reportDependents(name, log) {
-    const names = [...attachedTo(await refreshDependencies(), name).keys()];
-    if (names.length) alert(name, `it was started late, and ${names.join(', ')} may have to be restarted to use its network again`, log);
-}
-
-/** Starts the container if the stop of its restart has come, and it is still the one that was running then. */
-async function finishRestart(name, log) {
-    const record = pending.get(name);
-    if (!record) return;
+/** Reports the container if it is down, and forgets it once that is settled or has taken too long. */
+async function checkUnanswered(name, log) {
+    const entry = unanswered.get(name);
+    if (!entry) return;
     let row;
     let answered = true;
     try {
-        row = await findContainer(record.id);
+        row = await findContainer(entry.id ?? name);
     } catch {
         answered = false;
     }
-    // Someone may have stopped it through the agent just now
-    if (pending.get(name) !== record) return;
-    const running = Boolean(row?.State?.Running);
-
-    if (answered && row?.Name !== `/${name}`) {
-        pending.drop(name);
-        return log(`${name}: its restart is not finished, the container has gone`);
+    if (answered) {
+        const { Running, StartedAt } = row?.State ?? {};
+        const isOther = !row || (entry.id && row.Name !== `/${name}`);
+        // Whatever stop there was has come before that start
+        const isStarted = Running && (!entry.stop || (entry.startedAt && entry.startedAt !== StartedAt));
+        if (isOther || isStarted) return unanswered.delete(name);
+        if (!Running) {
+            unanswered.delete(name);
+            clearCache();
+            if (entry.up) alert(name, 'it is down after a stop or start that Docker did not answer in time. The agent does not start it', log);
+            return;
+        }
     }
-    if (answered && row.State.StartedAt !== record.startedAt) {
-        pending.drop(name);
-        log(`${name}: has been started since its restart was sent`);
-        return running ? reportDependents(name, log) : undefined;
-    }
-    if (!pending.inTime(record)) {
-        pending.drop(name);
-        const state = running ? 'still runs, but the stop can still come' : 'is down';
-        return alert(name, `Docker gave no answer to its restart in time. It ${answered ? state : 'may be down'}, and is not started by the agent`, log);
-    }
-    if (!answered || running) return;
-
-    log(`${name}: starting it, to finish its restart`);
-    const result = await runStreams(['container', 'start', record.id], { timeoutMs: ACTION_TIMEOUT_MS });
-    clearCache();
-    if (result.noAnswer) return;
-    pending.drop(name);
-    if (!result.ok) return alert(name, `it is down after a restart, and Docker refused to start it: ${result.stderr.trim()}`, log);
-    await reportDependents(name, log);
+    if (performance.now() - entry.since < LATE_STOP_MS) return;
+    unanswered.delete(name);
+    if (entry.up) alert(name, `Docker did not answer a stop or start of it in time. ${answered ? 'It runs, but the stop can still come' : 'It may be down'}, and the agent does not start it`, log);
 }
 
 const busy = new Set();
 
-/** Looks after every unfinished restart once, none waiting for another. Never rejects. */
-function finishRestarts(log = console.log) {
-    pending.releaseOld();
-    return Promise.all(pending.names().filter((name) => !busy.has(name)).map(async (name) => {
+/** Checks every such container once, none waiting for another. Never rejects. */
+function checkAll(log = console.log) {
+    return Promise.all([...unanswered.keys()].filter((name) => !busy.has(name)).map(async (name) => {
         busy.add(name);
         try {
-            await inOrder(name, () => finishRestart(name, log));
+            // Not in the middle of another action
+            await inOrder(name, () => checkUnanswered(name, log));
         } catch (error) {
             log(`${name}: ${error.message}`);
         } finally {
@@ -76,12 +57,11 @@ function finishRestarts(log = console.log) {
 
 /** Returns stop. */
 function start(log) {
-    finishRestarts(log);
     const timers = [
-        setInterval(() => finishRestarts(log), FINISH_MS),
+        setInterval(() => checkAll(log), CHECK_MS),
         setInterval(() => { if (unfinished()) recover(log); }, RECOVER_MS),
     ];
     return () => timers.forEach(clearInterval);
 }
 
-module.exports = { start, finishRestarts };
+module.exports = { start, checkAll };

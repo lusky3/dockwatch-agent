@@ -77,22 +77,26 @@ describe('a create that Docker does not answer', () => {
         expect(removals()).toEqual([['container', 'rm', id('f')]]);
     });
 
-    it('also replaces it if the answer never came', async () => {
+    it.each([
+        ['the answer never came', () => {}],
+        ['the connection broke', () => requests[0].reject(new Error('socket hang up'))],
+    ])('leaves one alone that it cannot tell from someone else\'s, as %s', async (_, end) => {
         await create();
+        end();
         web = made();
-        answering();
-        expect((await create()).Id).toBe(id('9'));
-        expect(removals()).toEqual([['container', 'rm', id('f')]]);
+        await tick();
+        answering(async () => { throw Object.assign(new Error('Conflict'), { statusCode: 409 }); });
+        expect((await create()).message).toBe('Conflict');
+        expect(removals()).toEqual([]);
     });
 
     it.each([
-        ['has been started since', { State: { Status: 'exited', Running: false } }],
-        ['is an older one', { Created: '2020-01-01T00:00:00Z' }],
-        ['is another one', { Id: id('b'), Created: '2020-01-01T00:00:00Z' }, id('f')],
+        ['has been started since', { State: { Status: 'exited', Running: false } }, id('f')],
+        ['is another one', { Id: id('b') }, id('f')],
     ])('does not replace the container if it %s', async (_, fields, late) => {
         await create();
         web = made(fields);
-        if (late) requests[0].resolve({ id: late });
+        requests[0].resolve({ id: late });
         await tick();
         answering(async () => { throw Object.assign(new Error('Conflict'), { statusCode: 409 }); });
         expect((await create()).message).toBe('Conflict');

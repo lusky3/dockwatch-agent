@@ -263,9 +263,6 @@ prune_volumes() {
     is 'an unnamed volume of a stopped container is kept' "$(exists volume "$used")" yes
 }
 
-on_record() { d exec agent sh -c 'cat /config/pending-actions.json 2>/dev/null || true'; }
-off_record() { ! on_record | grep "\"$1\":"; }
-
 late_stop() {
     local restarted shim
     d run -d -q --name restarted alpine:3 sleep 9999 >/dev/null
@@ -276,11 +273,11 @@ late_stop() {
     api docker/container/restart '{"name":"restarted"}' >/dev/null 2>&1 &
     # The stop is given up on after 150 seconds, or 10 more
     sleep 170
-    is 'the stop is on record' "$(on_record | grep -c '"restarted":.*"stopped":false')" 1
     inner pkill -CONT -f "$shim"
-    wait_for 'the start after the late stop' 120 inner sh -c "docker container inspect -f '{{.State.StartedAt}} {{.State.Status}}' restarted | grep running | grep -v $restarted"
-    wait_for 'the end of the record' 120 off_record restarted
-    is 'the container whose stop came late runs' "$(field restarted '{{.State.Status}}')" running
+    wait_for 'the report of the late stop' 120 logged 'needs attention: restarted: it is down'
+    # Two more checks
+    sleep 35
+    is 'the container whose stop came late is not started' "$(field restarted '{{.State.Status}} {{.State.StartedAt}}')" "exited $restarted"
 }
 
 if [[ -z "${IMAGE:-}" ]]; then
@@ -307,7 +304,7 @@ case_of 'A container that only has the suffix of a set aside one is left alone' 
 case_of 'A failed update puts the old container back' update_broken
 case_of 'An unhealthy container is restarted' restart_unhealthy
 case_of 'A prune removes only unnamed unused volumes' prune_volumes
-case_of 'A restart whose stop comes late is finished' late_stop
+case_of 'A restart whose stop comes late is reported' late_stop
 
 if [[ $PASSED -ne $CASES ]]; then
     echo "FAIL $PASSED/$CASES"

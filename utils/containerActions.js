@@ -5,7 +5,6 @@ const getDocker = require('./docker');
 const getDb = require('./database');
 const { run, runStreams, runStrict, runJson, assertRef } = require('./dockerCli');
 const { readJsonFile, writeJsonFile } = require('./fileStore');
-const pending = require('./pending');
 const { clearCache } = require('./processList');
 const { whileUpdating } = require('./pruneLock');
 const buildCreatePayload = require('./createPayload');
@@ -40,30 +39,32 @@ function inOrder(name, fn) {
     return next;
 }
 
-/** The container's own name, or `name` if there is no such container or Docker cannot say. */
-async function currentName(ref, name) {
+/** The container's own name, or null if there is no such container or Docker cannot say. */
+async function currentName(ref) {
     try {
         const [row] = JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }));
-        return row?.Name ? realName(row.Name.slice(1)) : name;
+        return row?.Name ? realName(row.Name.slice(1)) : null;
     } catch {
-        return name;
+        return null;
     }
 }
 
 /**
  * inOrder() for what a caller names a container by, which can be its ID or the
- * name an update has set it aside under. Those wait for the turn of its real name, which fn is given.
+ * name an update has set it aside under. Those wait for the turn of its real name, which fn is given,
+ * and whether that is known: it is not for an ID that Docker did not find or gave no answer to.
  */
 async function inOrderOf(ref, fn) {
     const name = realName(ref.replace(/^\//, ''));
     // Only this can be an ID or the start of one
-    if (!/^[0-9a-f]{1,64}$/.test(name)) return inOrder(name, () => fn(name));
+    if (!/^[0-9a-f]{1,64}$/.test(name)) return inOrder(name, () => fn(name, true));
     // Asked in the turn of what it was given. That keeps calls in order, and an update may
     // just now have nothing under this name. It ends before the wait for another turn
     // starts, or two that lead to each other could wait for ever.
     const { result } = await inOrder(name, async () => {
-        const current = await currentName(ref, name);
-        return { result: current === name ? await fn(name) : inOrder(current, () => fn(current)) };
+        const current = await currentName(ref);
+        const isHere = !current || current === name;
+        return { result: isHere ? await fn(name, Boolean(current)) : inOrder(current, () => fn(current, true)) };
     });
     return result;
 }
@@ -95,68 +96,69 @@ function stopCommand(name, inspect) {
 
 const startCommand = (name) => ({ args: ['container', 'start', name], timeoutMs: ACTION_TIMEOUT_MS });
 
-const send = ({ args, timeoutMs }) => runStreams(args, { timeoutMs });
 const output = ({ stdout, stderr }) => stdout + stderr;
-/** Stops what a caller names, waiting out its own grace period: a start sent before that would be undone by the stop. */
-const stopContainer = async (ref) => output(await send(stopCommand(ref, await inspectRef(ref))));
 
-/** Sends what stops a container for a restart, on record from before that. One that was not running is not. */
-async function sendRestart(command, row) {
-    if (row?.State?.Running) pending.restartSent(row);
-    const result = await send(command);
-    if (row && !result.noAnswer) pending.stopAnswered(row.Id);
+// How long a stop that Docker did not answer is reckoned with
+const LATE_STOP_MS = 10 * 60_000;
+
+/**
+ * Containers with a stop or start that Docker did not answer, by name, for jobs/recovery.js to
+ * report if that leaves them down: {id, startedAt, since, stop, up}. `id` and `startedAt` are
+ * from before the stop, if known. `stop`: it can still come. `up`: it was to run after all.
+ */
+const unanswered = new Map();
+
+/** The key in `unanswered` for what a caller names, by name or by ID. */
+function unansweredKey(ref) {
+    const name = ref.replace(/^\//, '');
+    if (unanswered.has(name) || !/^[0-9a-f]+$/.test(name)) return name;
+    return [...unanswered].find(([, { id }]) => id?.startsWith(name))?.[0] ?? name;
+}
+const forgetUnanswered = (ref) => unanswered.delete(unansweredKey(ref));
+
+/** Sends a command that stops a container. `row` is its inspect data from before, if there is any. */
+async function sendStop({ args, timeoutMs }, ref, row, up) {
+    const result = await runStreams(args, { timeoutMs });
+    if (!result.noAnswer) forgetUnanswered(ref);
+    else if (!row || row.State?.Running) {
+        unanswered.set(row?.Name?.slice(1) ?? unansweredKey(ref), { id: row?.Id, startedAt: row?.State.StartedAt, since: performance.now(), stop: true, up });
+    }
     return result;
 }
 
 async function sendStart(ref) {
-    const result = await send(startCommand(ref));
-    pending.startAnswered(ref, result);
+    const { args, timeoutMs } = startCommand(ref);
+    const result = await runStreams(args, { timeoutMs });
+    const key = unansweredKey(ref);
+    const entry = unanswered.get(key);
+    // A stop that is still to come undoes it
+    if (entry) entry.up = true;
+    else if (result.noAnswer) unanswered.set(key, { since: performance.now(), stop: false, up: true });
     return result;
 }
 
-/** The first step of a restart, which startContainer() goes on with. */
-async function stopToRestart(ref) {
+/** Stops what a caller names, waiting out its own grace period: a start sent before that would be undone by the stop. */
+async function stopContainer(ref) {
     const row = await inspectRef(ref);
-    return output(await sendRestart(stopCommand(ref, row), row));
+    return output(await sendStop(stopCommand(ref, row), ref, row, false));
 }
 const startContainer = async (ref) => output(await sendStart(ref));
 
 // --- Create ---
 
-/**
- * Creates that were given up on, by container name: {since, open, ids}. Docker may still
- * carry them out. `open` of them have had no answer yet, the oldest from `since`, and
- * `ids` are the containers it made of others.
- */
-const givenUp = new Map();
-
-/** Keeps track of a create that was sent at `since` and is no longer waited for. */
-function giveUp(name, since, request) {
-    const entry = givenUp.get(name) ?? { since, open: 0, ids: [] };
-    if (!entry.open) entry.since = since;
-    entry.open += 1;
-    givenUp.set(name, entry);
-    request.then(({ id }) => {
-        entry.open -= 1;
-        entry.ids.push(id);
-        clearCache();
-    }, (error) => {
-        // Without a status the connection broke, which says nothing of the container
-        if (error.statusCode) entry.open -= 1;
-    });
-}
+/** The IDs of what Docker has made of creates that were given up on, by container name. */
+const lateCreates = new Map();
 
 /**
  * Removes the container that a create given up on has made after all, so that the name is
- * free for a new one. Only if it has never been started. Until then it is kept: the caller
- * has removed the original, so it can be all there is. Call it from inOrder().
+ * free for a new one. Only by the ID Docker gave for it, as anyone can have made one of that
+ * name, and only if it has never been started. Until then it is kept: the caller has removed
+ * the original, so it can be all there is. Call it from inOrder().
  */
 async function removeLateCreate(name) {
-    const entry = givenUp.get(name);
-    if (!entry) return;
+    if (!lateCreates.has(name)) return;
     const row = await look(name);
-    if (row?.State?.Status !== 'created') return;
-    if (!entry.ids.includes(row.Id) && !(entry.open && Date.parse(row.Created) >= entry.since)) return;
+    if (row?.State?.Status !== 'created' || !lateCreates.get(name)?.has(row.Id)) return;
     // If it stays, Docker refuses the new one and says why
     await run(['container', 'rm', row.Id], { timeoutMs: ACTION_TIMEOUT_MS });
 }
@@ -167,7 +169,6 @@ async function removeLateCreate(name) {
  * @returns {Promise<string>} its ID
  */
 async function createContainer(name, payload) {
-    const since = Date.now();
     let timer;
     const timeout = new Promise((resolve) => { timer = setTimeout(resolve, createTimeoutMs, null); });
     try {
@@ -175,10 +176,13 @@ async function createContainer(name, payload) {
         const request = getDocker().createContainer({ _query: { name }, _body: payload });
         const created = await Promise.race([request, timeout]);
         if (!created) {
-            giveUp(name, since, request);
+            request.then(({ id }) => {
+                lateCreates.set(name, (lateCreates.get(name) ?? new Set()).add(id));
+                clearCache();
+            }, () => {});
             throw new Error('Docker did not answer the create request');
         }
-        givenUp.delete(name);
+        lateCreates.delete(name);
         return created.id;
     } finally {
         clearTimeout(timer);
@@ -305,13 +309,9 @@ async function look(name) {
  * @param {object|null} inspect  its inspect data, if there is any to be had
  */
 async function restart(name, inspect) {
-    let error = await failureOf(sendRestart(restartCommand(name, inspect), inspect));
-    // Still running: it was not stopped, so there is nothing to start. If Docker gave no
-    // answer it can still be stopped, and jobs/recovery.js looks after that.
-    if (!error || (await look(name))?.State?.Running) {
-        if (pending.get(name)?.stopped) pending.drop(name);
-        return error;
-    }
+    let error = await failureOf(sendStop(restartCommand(name, inspect), name, inspect, true));
+    // Still running: it was not stopped, so there is nothing to start
+    if (!error || (await look(name))?.State?.Running) return error;
     for (let retry = 0; error && retry < START_RETRIES; retry += 1) {
         await pause();
         error = await failureOf(sendStart(name));
@@ -438,5 +438,5 @@ const _setCreateTimeout = (ms = CREATE_TIMEOUT_MS) => { createTimeoutMs = ms; };
 
 module.exports = {
     SUFFIX, findParent, isUp, _setRetryDelay, _setCreateTimeout, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
-    ACTION_TIMEOUT_MS, inOrder, inOrderOf, stopCommand, startCommand, findContainer, attachedTo, stopContainer, stopToRestart, startContainer, createContainer, removeLateCreate, createFromInspect, refreshDependencies, restartWithDependencies,
+    ACTION_TIMEOUT_MS, inOrder, inOrderOf, stopCommand, startCommand, findContainer, unanswered, forgetUnanswered, LATE_STOP_MS, stopContainer, startContainer, createContainer, removeLateCreate, createFromInspect, refreshDependencies, restartWithDependencies,
 };

@@ -11,13 +11,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
+    SUFFIX, ACTION_TIMEOUT_MS, LATE_STOP_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
 } = require('../utils/containerActions');
 const { alert } = require('../utils/attention');
 const { unknownVolume } = require('../utils/createPayload');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR, writeRecord } = require('../utils/fileStore');
-const pending = require('../utils/pending');
+const { within } = require('../utils/pending');
 const { clearCache } = require('../utils/processList');
 const withoutImageDefaults = require('../utils/imageDefaults');
 const { withOwnMac } = require('../utils/macAddress');
@@ -120,6 +120,7 @@ async function create(inspectData, dependencies) {
 // `stopSent`: when a stop was sent that Docker has not answered, to the container that
 // had run since `startedAt`. `waiting`: it was put back, and that stop can still come.
 // `leaveDown`: someone has taken it down since, so it is put back, but not started.
+// `newId`: the container that was made to replace it.
 // `settled`: it is as it was before the update, but another of the group is not
 // yet. If it is stopped from then on, someone wanted that.
 
@@ -306,9 +307,11 @@ async function updateBlocker(name) {
 /**
  * Rejects if the container is left stopped, so that the journal keeps that it
  * should run: recover() tries again until it runs or someone has removed it.
+ * @param {() => boolean} isLeftDown  asked before every start, as a Compose command does not wait for this
  */
-async function startAgain(name, log) {
+async function startAgain(name, log, isLeftDown) {
     for (let attempt = 1; ; attempt += 1) {
+        if (isLeftDown()) return;
         try {
             log(`starting ${name}`);
             await start(name);
@@ -346,7 +349,7 @@ function lateStop(entry, old) {
         forgetStop(entry);
         return waiting ? 'over' : null;
     }
-    if (pending.inTime({ since: entry.stopSent })) {
+    if (within(entry.stopSent, LATE_STOP_MS)) {
         if (Running) {
             entry.waiting = true;
             throw new Error('waiting for a stop that Docker has not answered');
@@ -400,10 +403,8 @@ async function restore(entry, log, save) {
         entry.settled = false;
         log(`stopping ${name}, to rejoin the network`);
         await stopEntry(entry, old, save);
-        // A Compose command does not wait for this
-        if (isLeftDown()) return null;
     }
-    await startAgain(name, log);
+    await startAgain(name, log, isLeftDown);
     return null;
 }
 
@@ -476,6 +477,8 @@ async function swap(entry, row, dependencies, log, save) {
     const id = await create(row, dependencies);
     // Where createFromInspect() looks up the parent of the next ones
     if (dependencies[name]) dependencies[name].id = id;
+    entry.newId = id;
+    save();
     if (!wasRunning) return;
     log(`starting ${name}`);
     await start(name);
@@ -484,7 +487,6 @@ async function swap(entry, row, dependencies, log, save) {
 
 function refuseUnfinished(name) {
     if (unfinishedNames().has(name)) throw new Error(`an earlier update of ${name} is unfinished`);
-    if (pending.get(name)) throw new Error(`the last restart of ${name} is unfinished`);
 }
 
 /** Rejects, as 'held', if the pulled image must not be used. */
@@ -650,9 +652,8 @@ async function setAsideNames() {
 /**
  * Has an update that is not finished put containers back without starting them, as someone
  * takes them down. That says nothing of whether the update was complete. Never throws.
- * @param {(entry: {name: string, id: string}) => boolean} isMeant
  */
-function leaveDown(isMeant) {
+function markDown(isMeant) {
     for (const [parent, group] of Object.entries(readJournal())) {
         const entries = group.containers.filter(isMeant);
         if (!entries.length) continue;
@@ -667,6 +668,20 @@ function leaveDown(isMeant) {
         }
     }
 }
+
+/**
+ * The same for the container that a caller names.
+ * @param {boolean} isKnown  whether that is its name. If not, it can also be the start of an ID,
+ *   of the old container or the new one, unless there is one of exactly that name.
+ */
+function leaveDown(ref, isKnown) {
+    const isNamed = (entry) => entry.name === ref;
+    const isId = (entry) => [entry.id, entry.newId].some((id) => id?.startsWith(ref));
+    const entries = Object.values(readJournal()).flatMap((group) => group.containers);
+    markDown(isKnown || entries.some(isNamed) ? isNamed : isId);
+}
+/** The same for all of them. */
+const leaveAllDown = () => markDown(() => true);
 
 let recovering = null;
 
@@ -703,4 +718,4 @@ const _setDelay = (upMs, createMs) => {
     _setCreateTimeout(createMs);
 };
 
-module.exports = { SUFFIX, leaveDown, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };
+module.exports = { SUFFIX, leaveDown, leaveAllDown, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };

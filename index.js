@@ -152,6 +152,7 @@ app.listen(PORT, (error) => {
     console.log(`Dockwatch Agent listening on port ${PORT}`);
     // First, so that no job sees a container an update left set aside. Neither ever rejects.
     if (require.main === module) {
+        // Deletes what an earlier version left in it
         pending.load();
         const log = schedule.logger('pulls');
         recover(log).then(() => recovery.start(log)).then(() => logSummary(schedule.logger('summary'))).then(() => schedule.start());

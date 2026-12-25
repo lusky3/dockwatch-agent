@@ -114,16 +114,13 @@ The primary waits `remoteServerTimeout` seconds (20 by default) for each call, t
 
 The agent itself waits for Docker for a limited time, so that a daemon that hangs cannot block a container's queue or a job: 15 minutes for a pull, a prune and a compose command, 5 minutes for a create, and 2.5 minutes for other actions, or longer if the container has a longer stop timeout or shutdown delay (up to an hour).
 
-If Docker still makes a container after its create was reported as failed, that is left in place, not started. The next create of that name replaces it, unless it has been started or the agent was restarted since.
+If Docker still makes a container after its create was reported as failed, that is left in place, not started. The next create of that name replaces it, but only if Docker has since told the agent that the container came of that create, and it has never been started. Otherwise that create is refused because the name is taken, and you have to remove the container yourself. The agent forgets this when it is restarted.
 
-Docker can also carry out a stop late, after the agent has gone on. The agent then finishes what it was doing, but nothing else:
+Docker can also carry out a stop late, after the agent has gone on, or never carry out a start. **The agent does not start the container later on.** It checks for up to 10 minutes after it gave up on a restart, or on a stop or start of a container that is to run. If it finds the container down, or cannot find out, it writes `needs attention` to the log of `pulls` and sends a "state change" notification. Start the container yourself then. The agent forgets this too when it is restarted, and it does not report a container that you have stopped, killed or removed through Dockwatch.
 
-- **A restart of its own**, through the API or by a job, whose stop or start got no answer: it starts the container once that is down.
-- **An update that it undoes**: it starts the old container again.
+The one exception is **an update that failed and is undone**, whatever the pulls task is set to. If the stop of the old container comes late, the agent starts that again, for 10 minutes from when the stop was sent, also if it is restarted meanwhile. After that it only reports it, in the same way. (An update that was cut off by a restart of the agent is still undone however long that took.) The old container is put back but not started if you stop, kill or remove the container through Dockwatch meanwhile. The same goes for every unfinished update after a Compose command through Dockwatch that can stop containers (`stop`, `down`, `kill`, `rm`, `up`, `create`, `run`, `scale` or `watch`), as the agent cannot tell which it is for.
 
-It does so for 10 minutes from when the stop was sent, also if it is restarted meanwhile, and only for the same container under the same name. It is over at once when Docker refuses the start, or when you stop, kill or remove the container through Dockwatch. A Compose command through Dockwatch that can stop containers (`stop`, `down`, `kill`, `rm`, `up`, `create`, `run`, `scale` or `watch`) ends it for every container, as the agent cannot tell which it is for. If the old container of an update is still set aside then, it is put back, but not started. If you stop the container with Docker itself in that time, it is started again once. After the 10 minutes the agent starts nothing, writes `needs attention` to the log of `pulls`, and sends a "state change" notification. (An update that was cut off by a restart of the agent is still undone however long that took.)
-
-Everything else is only reported in that log: a create or removal that fails or gets no answer, and containers that may have lost their network because the one they share it with was started late. Look at the container, and run the update or the action again.
+A create or removal that fails or gets no answer is only written to that log. Look at the container, and run the update or the action again.
 
 ## Upgrading from 2.0
 
