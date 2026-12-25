@@ -1,0 +1,99 @@
+# Every API route and job of upstream Dockwatch, and whether this agent has it.
+# completeness.sh fails on one that is missing here: look at it, then add it.
+# "ANY" is a route that upstream answers whatever the method.
+supported ANY database/containers
+supported ANY database/groups
+supported ANY database/migrations
+supported ANY docker/networks
+supported ANY docker/permissions
+supported ANY docker/processList
+supported ANY notification/test
+supported GET database/container/group
+supported GET database/container/hash
+supported GET database/group/container/links
+supported GET database/group/links
+supported GET database/notification/link/platform/name
+supported GET database/notification/links
+supported GET database/notification/platforms
+supported GET database/notification/trigger/enabled
+supported GET database/notification/triggers
+supported GET database/servers
+supported GET database/settings
+unsupported GET database/users
+supported GET docker/compose/command
+supported GET docker/container/inspect
+supported GET docker/container/logs
+supported GET docker/container/ports
+supported GET docker/container/shell
+supported GET docker/container/stats
+supported GET docker/create/run
+supported GET docker/images/sizes
+supported GET docker/orphans/containers
+supported GET docker/orphans/networks
+supported GET docker/orphans/volumes
+supported GET docker/unused/containers
+supported GET dockerAPI/container/create
+supported GET file/commands
+supported GET file/dependency
+supported GET file/health
+supported GET file/metrics
+supported GET file/pull
+supported GET file/sse
+supported GET file/state
+supported GET file/stats
+supported GET server/log
+supported GET server/ping
+supported GET server/time
+supported GET stats/containers
+supported GET stats/metrics
+supported GET stats/overview
+supported GET system/memcache/get
+supported POST database/container/add
+supported POST database/container/delete
+supported POST database/container/group/add
+supported POST database/container/group/delete
+supported POST database/container/update
+supported POST database/group/container/link/add
+supported POST database/group/container/link/remove
+supported POST database/group/container/update
+supported POST database/notification/link/add
+supported POST database/notification/link/delete
+supported POST database/notification/link/update
+supported POST database/servers
+supported POST database/setting
+supported POST database/settings
+unsupported POST database/users
+supported POST docker/container/create
+supported POST docker/container/kill
+supported POST docker/container/pull
+supported POST docker/container/remove
+supported POST docker/container/restart
+supported POST docker/container/start
+supported POST docker/container/stop
+supported POST docker/image/remove
+supported POST docker/login
+supported POST docker/network/remove
+supported POST docker/volume/remove
+supported POST file/commands
+supported POST file/dependency
+supported POST file/health
+supported POST file/metrics
+supported POST file/pull
+supported POST file/sse
+supported POST file/state
+supported POST file/stats
+supported POST server/log/delete
+supported POST server/log/purge
+supported POST server/task/run
+supported POST system/memcache/set
+supported crons/backup
+supported crons/commands
+supported crons/dispatcher
+supported crons/health
+supported crons/housekeeper
+supported crons/prune
+supported crons/pulls
+unsupported crons/security
+unsupported crons/sse
+supported crons/state
+supported crons/stats

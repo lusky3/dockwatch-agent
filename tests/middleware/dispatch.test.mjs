@@ -24,7 +24,7 @@ describe('?request= dispatch', () => {
     it('keeps the other parameters and ignores request in the body', async () => {
         const res = await t.post('/api/?request=docker/container/stop', { name: 'x', request: 'docker/container/stop' });
         expect(res.status).toBe(200);
-        expect(t.args()).toEqual([['container', 'stop', 'x']]);
+        expect(t.actions()).toEqual([['container', 'stop', 'x']]);
         const link = await t.post('/api/?request=database/notification/link/add&platformId=1',
             { triggerIds: [1], platformParameters: {}, senderName: 's' });
         expect(link.status).toBe(200);

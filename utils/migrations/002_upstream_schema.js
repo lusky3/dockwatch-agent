@@ -96,4 +96,4 @@ function up(db) {
     for (const [key, value] of Object.entries(SETTINGS)) seed.run(key, value);
 }
 
-module.exports = { name: '002_upstream_schema', up };
+module.exports = { name: '002_upstream_schema', up, PLATFORMS, TRIGGERS, SETTINGS };

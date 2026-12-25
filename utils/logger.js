@@ -44,19 +44,59 @@ const logsIn = (dir, filter = () => true) => (fs.existsSync(dir)
     ? fs.readdirSync(dir).filter((f) => f.endsWith('.log') && filter(f)).map((f) => path.join(dir, f))
     : []);
 
-/** Removes a group directory's logs and the top-level logs prefixed with its name. */
-function purgeGroup(group) {
+/** A group directory's logs and the top-level logs prefixed with its name. */
+function groupLogs(group) {
     ensureDir();
     const name = safeName(group);
-    const files = [...logsIn(path.join(LOG_DIR, name)), ...logsIn(LOG_DIR, (f) => f.startsWith(name))];
+    return [...logsIn(path.join(LOG_DIR, name)), ...logsIn(LOG_DIR, (f) => f.startsWith(name))];
+}
+
+function purgeGroup(group) {
+    const files = groupLogs(group);
     for (const file of files) fs.unlinkSync(file);
     return files;
 }
 
-function appendLog(name, message) {
-    ensureDir();
-    const line = `[${new Date().toISOString()}] ${message}\n`;
-    fs.appendFileSync(getLogPath(name), line, 'utf8');
+const DAY_MS = 86_400_000;
+// What appendLog starts an entry with
+const STAMP = /^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\] /;
+
+function trimFile(file, oldest) {
+    const lines = fs.readFileSync(file, 'utf8').split(/(?<=\n)/);
+    let expired = false;
+    const kept = lines.filter((line) => {
+        const stamp = STAMP.exec(line);
+        if (stamp) expired = Date.parse(stamp[1]) < oldest;
+        return !expired;
+    });
+    if (kept.length === lines.length) return 0;
+    if (kept.length) fs.writeFileSync(file, kept.join(''), 'utf8');
+    else fs.unlinkSync(file);
+    return lines.length - kept.length;
 }
 
-module.exports = { readLog, logExists, deleteLog, purgeGroup, appendLog };
+/**
+ * Removes the group's entries older than `maxAgeDays` (at least 1), along with
+ * their continuation lines, and any file left empty. Returns the lines removed.
+ */
+function trimLogs(group, maxAgeDays) {
+    const oldest = Date.now() - (maxAgeDays >= 1 ? maxAgeDays : 1) * DAY_MS;
+    let removed = 0;
+    for (const file of groupLogs(group)) {
+        try {
+            removed += trimFile(file, oldest);
+        } catch (error) {
+            console.error(`Cannot trim ${file}: ${error.message}`);
+        }
+    }
+    return removed;
+}
+
+function appendLog(name, message) {
+    const fp = getLogPath(name);
+    // Also makes the directory of a grouped log
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.appendFileSync(fp, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
+}
+
+module.exports = { readLog, logExists, deleteLog, purgeGroup, appendLog, trimLogs };

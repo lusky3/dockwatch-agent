@@ -1,11 +1,16 @@
-const crypto = require('node:crypto');
 const getDocker = require('../utils/docker');
-const getDb = require('../utils/database');
-const { run, runStreams, runStrict, runJson, toJsonArray, assertRef } = require('../utils/dockerCli');
+const { run, runStreams, runStrict, runJson, dockerStats, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
+const { report } = require('../utils/attention');
+const pending = require('../utils/pending');
 const { clearCache } = require('../utils/processList');
+const { whileUpdating } = require('../utils/pruneLock');
+const { leaveDown, leaveAllDown } = require('../jobs/update');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
+const {
+    inOrder, inOrderOf, stopContainer, startContainer, forgetUnanswered, createContainer, removeLateCreate, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+} = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
 // Endpoints whose upstream result is Docker CLI output run the CLI, so their
@@ -14,7 +19,7 @@ const { truthy } = require('../middleware/params');
 
 const ACTION_TIMEOUT_MS = 150_000;
 const LONG_TIMEOUT_MS = 15 * 60_000;
-const STATS_TIMEOUT_MS = 60_000;
+const INSPECT_TIMEOUT_MS = 15_000;
 
 const send = (res, result) => res.json({ code: 200, response: { result } });
 
@@ -52,21 +57,9 @@ const refs = (value) => {
     names.forEach(assertRef);
     return names.length ? names : [assertRef('')];
 };
-// A primary stops waiting after its remoteServerTimeout and sends the next step
-// of an update anyway, so the agent keeps the steps in order.
-const queues = new Map();
-function inOrder(name, fn) {
-    const next = (queues.get(name) || Promise.resolve()).catch(() => {}).then(() => fn());
-    queues.set(name, next);
-    const clear = () => { if (queues.get(name) === next) queues.delete(name); };
-    next.then(clear, clear);
-    return next;
-}
 const pulls = new Map();
 
-const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 const parse = (json) => JSON.parse(json);
-const shortId = (id) => String(id || '').replace('sha256:', '').slice(0, 12);
 
 // --- Read ---
 
@@ -76,7 +69,7 @@ const getProcessList = handle((params) => {
     return runJson(['ps', '--all', '--no-trunc', '--size=false']);
 });
 
-const getStats = handle(() => runJson(['stats', '--all', '--no-trunc', '--no-stream'], { timeoutMs: STATS_TIMEOUT_MS }));
+const getStats = handle(() => dockerStats());
 
 const getContainerInspect = handle((params) => {
     const names = refs(need(params, 'name'));
@@ -123,19 +116,8 @@ const getPermissions = handle(() => runStrict(['ps', '--quiet']).then(() => 'tru
 
 // --- Orphans and unused ---
 
-/** Short IDs of the images behind any container. Throws if they cannot be listed. */
-async function usedImages() {
-    const ids = words(await runStrict(['ps', '--all', '--quiet', '--no-trunc']));
-    if (!ids.length) return new Set();
-    return new Set(parse(await runJson(['inspect', ...ids])).map((c) => shortId(c.Image)));
-}
-
 // Upstream means dangling images here, not containers
-const getOrphansContainers = handle(async () => {
-    const used = await usedImages();
-    const dangling = parse(await runJson(['images', '-f', 'dangling=true']));
-    return JSON.stringify(dangling.filter((image) => !used.has(shortId(image.ID))));
-});
+const getOrphansContainers = handle(async () => JSON.stringify(await orphanImages()));
 
 // Upstream means images no container uses
 const getUnusedContainers = handle(async () => {
@@ -146,33 +128,11 @@ const getUnusedContainers = handle(async () => {
         .map(({ ID, Repository, Tag }) => ({ ID, Repository, Tag })));
 });
 
-const getOrphansNetworks = handle(async () => {
-    const orphans = [];
-    for (const network of parse(await runJson(['network', 'ls']))) {
-        if (['bridge', 'host', 'none'].includes(network.Name)) continue;
-        const [inspect] = parse(await runJson(['network', 'inspect', network.ID]));
-        if (inspect && Object.keys(inspect.Containers || {}).length === 0) orphans.push(network);
-    }
-    return JSON.stringify(orphans);
-});
+const getOrphansNetworks = handle(async () => JSON.stringify(await orphanNetworks()));
 
-const getOrphansVolumes = handle(() => runJson(['volume', 'ls', '-f', 'dangling=true']));
+const getOrphansVolumes = handle(() => orphanVolumes());
 
 // --- Container actions ---
-
-function stopContainer(name) {
-    const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM containers WHERE hash = ?').get(md5(name));
-    const args = ['container', 'stop'];
-    let timeoutMs = ACTION_TIMEOUT_MS;
-    if (truthy(row?.shutdownDelay)) {
-        const seconds = Number(row.shutdownDelaySeconds) >= 5 ? Math.min(Math.floor(row.shutdownDelaySeconds), 3600) : 120;
-        args.push('-t', String(seconds));
-        timeoutMs = Math.max(timeoutMs, (seconds + 30) * 1000);
-    }
-    return run([...args, name], { timeoutMs });
-}
-
-const startContainer = (name) => run(['container', 'start', name], { timeoutMs: ACTION_TIMEOUT_MS });
 
 const logLine = (action, output) => `docker/container/${action}: ${JSON.stringify(output)}`;
 
@@ -182,19 +142,30 @@ function dependenciesOf(name) {
 }
 
 /**
+ * Runs fn, which takes a container down, in its turn. The agent does not start it again
+ * after that, whatever update it has yet to undo.
+ */
+const toStayDown = (ref, fn) => inOrderOf(ref, (name, isKnown) => {
+    forgetUnanswered(ref);
+    leaveDown(name, isKnown);
+    return fn();
+});
+
+/**
  * Run the steps for a container and, when asked, for the containers that depend
  * on it. With `dependencies` the result is upstream's list of log lines.
  */
-const containerAction = (steps, heading) => mutate(async (params) => {
+const containerAction = (steps, heading, inTurn = inOrderOf) => mutate(async (params) => {
     const name = ref(params, 'name');
     const log = [];
     let output;
-    const apply = async (target) => {
+    // In one turn: an update between a stop and a start would take the container for a stopped one
+    const apply = (target) => inTurn(target, async () => {
         for (const [action, fn] of steps) {
-            output = await inOrder(target, () => fn(target));
+            output = await fn(target);
             log.push(logLine(action, output));
         }
-    };
+    });
 
     await apply(name);
     if (!truthy(params.dependencies)) return output;
@@ -209,22 +180,37 @@ const containerAction = (steps, heading) => mutate(async (params) => {
 
 // The headings, typos included, are upstream's
 const postContainerStart = containerAction([['start', startContainer]], 'starting dependenices...');
-const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...');
+const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...', toStayDown);
 const postContainerRestart = containerAction([['stop', stopContainer], ['start', startContainer]], 'restarting dependencies...');
 
-const containerCommand = (...command) => mutate((params) => {
+const postContainerKill = mutate((params) => {
     const name = ref(params, 'name');
-    return inOrder(name, () => run(['container', ...command, name], { timeoutMs: ACTION_TIMEOUT_MS }));
+    return toStayDown(name, () => run(['container', 'kill', name], { timeoutMs: ACTION_TIMEOUT_MS }));
 });
 
-const postContainerKill = containerCommand('kill');
-
-const postContainerRemove = containerCommand('rm', '-f');
+const postContainerRemove = mutate((params) => {
+    const name = ref(params, 'name');
+    // A running prune would take its image, which a create may need next
+    return toStayDown(name, () => whileUpdating(async () => {
+        pending.hold(name);
+        const { ok, stdout, stderr } = await runStreams(['container', 'rm', '-f', name], { timeoutMs: ACTION_TIMEOUT_MS });
+        if (!ok) report(name, `its removal failed: ${stderr.trim()}`);
+        return stdout + stderr;
+    }));
+});
 
 // `name` is an image reference here
 const postContainerPull = mutate(async (params) => {
     const image = ref(params, 'name');
-    const pull = run(['image', 'pull', image], { timeoutMs: LONG_TIMEOUT_MS });
+    const pull = whileUpdating(async () => {
+        pending.hold(image);
+        try {
+            return await run(['image', 'pull', image], { timeoutMs: LONG_TIMEOUT_MS });
+        } finally {
+            // Anew, until the create, which is some requests away
+            pending.hold(image);
+        }
+    });
     pulls.set(image, pull);
     try {
         return await pull;
@@ -255,19 +241,25 @@ function parseInspect(value) {
 const postContainerCreate = mutate(async (params) => {
     const inspect = parseInspect(need(params, 'inspect'));
     let debug;
+    let name;
     try {
         const built = buildCreatePayload(inspect, readJsonFile('dependency'));
         debug = built.debug;
-        const name = assertRef(built.container);
-        // _query and _body keep the payload, environment values included, out of the URL
+        name = assertRef(built.container);
         // Queued behind the stop and remove of this name, and ahead of its start
-        const created = await inOrder(name, async () => {
+        const Id = await inOrder(name, async () => {
             await pulls.get(built.payload.Image)?.catch(() => {});
-            return getDocker().createContainer({ _query: { name }, _body: built.payload });
+            return whileUpdating(async () => {
+                await removeLateCreate(name);
+                return createContainer(name, built.payload);
+            });
         });
-        return { Id: created.id, Warnings: [], debug };
+        pending.release(name, built.payload.Image);
+        return { Id, Warnings: [], debug };
     } catch (error) {
-        return { message: error.json?.message || error.message, debug };
+        const message = error.json?.message || error.message;
+        report(name ?? 'a container', `its create failed: ${message}`);
+        return { message, debug };
     }
 });
 
@@ -275,14 +267,17 @@ const postContainerCreate = mutate(async (params) => {
 const getCreateCompose = async (req, res) => {
     const { name } = req.params_;
     if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+    // dockerode has no limit of its own
+    const abortSignal = AbortSignal.timeout(INSPECT_TIMEOUT_MS);
     try {
         const container = getDocker().getContainer(assertRef(name));
-        const data = await container.inspect();
+        const data = await container.inspect({ abortSignal });
         const compose = buildComposeFromInspect(data);
         res.json({ code: 200, response: { result: compose } });
     } catch (error) {
         const status = error.status || 500;
-        res.status(status).json({ code: status, error: error.message });
+        const message = abortSignal.aborted ? 'Docker did not answer the inspect request' : error.message;
+        res.status(status).json({ code: status, error: message });
     }
 };
 
@@ -345,9 +340,15 @@ const getContainerShell = handle(async (params) => {
     return JSON.stringify(output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim());
 });
 
+// Compose commands that stop containers, or can
+const TAKES_DOWN = ['stop', 'down', 'kill', 'rm', 'up', 'create', 'run', 'scale', 'watch'];
+
 const getComposeCommand = mutate((params) => {
     const name = ref(params, 'name');
-    return run(['compose', ...split(need(params, 'params')), name], { timeoutMs: LONG_TIMEOUT_MS });
+    const command = split(need(params, 'params'));
+    // Which containers it is for cannot be told
+    if ([...command, name].some((word) => TAKES_DOWN.includes(word))) leaveAllDown();
+    return run(['compose', ...command, name], { timeoutMs: LONG_TIMEOUT_MS });
 });
 
 module.exports = {
@@ -359,5 +360,5 @@ module.exports = {
     getNetworks, postNetworkRemove,
     getOrphansContainers, getOrphansNetworks, getOrphansVolumes,
     getPermissions, getStats, getUnusedContainers, postVolumeRemove,
-    postLogin, getContainerShell, getComposeCommand
+    postLogin, getContainerShell, getComposeCommand, split
 };

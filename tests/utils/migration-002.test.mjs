@@ -55,7 +55,7 @@ function open(file) {
 afterAll(() => getDb?._close());
 
 const rows = (db, table) => db.prepare(`SELECT * FROM ${table}`).all();
-const settingsOf = (db) => Object.fromEntries(rows(db, 'settings').map((r) => [r.key, r.value]));
+const settingsOf = (db) => Object.fromEntries(rows(db, 'settings').map((r) => [r.name, r.value]));
 const dump = (db) => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'migrations' ORDER BY name")
     .all().map(({ name }) => [name, rows(db, name)]));
 
@@ -68,12 +68,12 @@ describe('002_upstream_schema on a 1.x database', () => {
 
     it('keeps containers, groups, group links and servers', () => {
         db = open(file);
-        expect(rows(db, 'containers')[0]).toMatchObject({
+        expect(rows(db, 'container_settings')[0]).toMatchObject({
             hash: 'h1', updates: 2, frequency: '0 1 * * *', shutdownDelaySeconds: 45,
             minAge: 0, autoRestart: 0, autoRestartFrequency: '0 2 * * *', lastUpdateCronTime: 0, containerGui: null,
         });
-        expect(rows(db, 'groups_')[0]).toMatchObject({ name: 'media', hash: md5('media') });
-        expect(rows(db, 'group_container_links')).toHaveLength(1);
+        expect(rows(db, 'container_groups')[0]).toMatchObject({ name: 'media', hash: md5('media') });
+        expect(rows(db, 'container_group_link')).toHaveLength(1);
         const servers = rows(db, 'servers');
         expect(servers[0]).toMatchObject({ id: 1, name: 'Dockwatch', apikey: 'agent-key' });
         expect(servers[1]).toMatchObject({ id: 2, name: 'a', url: 'http://h', apikey: 'z' });
@@ -85,15 +85,15 @@ describe('002_upstream_schema on a 1.x database', () => {
         for (const key of ['apiKey', 'theme', 'updateCheckFrequency', 'autoUpdate', 'notificationsEnabled', 'pruneImages']) {
             expect(settings).not.toHaveProperty(key);
         }
-        expect(settings).toMatchObject({ custom: 'kept', backupKeep: '30', backupTime: '03:00', usageMetricsRetention: '0', migration: '031' });
+        expect(settings).toMatchObject({ custom: 'kept', backupKeep: '30', backupTime: '03:00', usageMetricsRetention: '0', migration: '022' });
     });
 
     it('moves the old notification tables aside', () => {
         expect(rows(db, 'legacy_notification_links')).toHaveLength(1);
-        expect(rows(db, 'notification_links')).toEqual([]);
-        expect(rows(db, 'notification_platforms').map((p) => [p.id, p.platform])).toEqual([[1, 'Notifiarr'], [2, 'Telegram'], [3, 'Mattermost']]);
-        expect(rows(db, 'notification_triggers').map((r) => r.name)).toEqual(TRIGGERS);
-        expect(rows(db, 'notification_triggers')[0]).toMatchObject({ id: 1, label: 'Updated', event: 'updates' });
+        expect(rows(db, 'notification_link')).toEqual([]);
+        expect(rows(db, 'notification_platform').map((p) => [p.id, p.platform])).toEqual([[1, 'Notifiarr'], [2, 'Telegram'], [3, 'Mattermost']]);
+        expect(rows(db, 'notification_trigger').map((r) => r.name)).toEqual(TRIGGERS);
+        expect(rows(db, 'notification_trigger')[0]).toMatchObject({ id: 1, label: 'Updated', event: 'updates' });
     });
 
     it('changes nothing when opened again', () => {
@@ -114,8 +114,8 @@ describe('a new database', () => {
     it('has the upstream schema and no legacy rows', () => {
         const db = open(path.join(dir, 'new.db'));
         expect(rows(db, 'servers')).toHaveLength(1);
-        expect(rows(db, 'notification_platforms')).toHaveLength(3);
-        expect(rows(db, 'notification_triggers')).toHaveLength(12);
+        expect(rows(db, 'notification_platform')).toHaveLength(3);
+        expect(rows(db, 'notification_trigger')).toHaveLength(12);
         expect(rows(db, 'legacy_notification_links')).toEqual([]);
         expect(rows(db, 'legacy_notification_platforms')).toEqual([]);
         expect(settingsOf(db)).toMatchObject({ remoteServerTimeout: '20', updates: '2', updatesFrequency: '0 2 * * *', defaultTheme: 'darkly', autoPruneImages: '' });

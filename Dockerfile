@@ -8,7 +8,9 @@ LABEL org.opencontainers.image.title="Dockwatch Agent" \
       org.opencontainers.image.url="https://github.com/lusky3/dockwatch-agent" \
       org.opencontainers.image.documentation="https://github.com/lusky3/dockwatch-agent/blob/main/README.md"
 
-RUN apk add --no-cache python3 make g++ docker-cli docker-cli-compose
+RUN apk add --no-cache python3 make g++ docker-cli docker-cli-compose tzdata
+
+COPY --from=ghcr.io/regclient/regctl:v0.12.0 /regctl /usr/local/bin/regctl
 
 WORKDIR /app
 
@@ -27,7 +29,6 @@ VOLUME ["/config"]
 ENV PORT=9999
 ENV NODE_ENV=production
 ENV DOCKWATCH_API_KEY=dockwatch
-ENV DB_PATH=/config/dockwatch.db
 ENV CONFIG_PATH=/config
 ENV LOG_PATH=/config/logs
 # keep registry logins across container updates

@@ -9,6 +9,13 @@ const dispatch = require('./middleware/dispatch');
 const params = require('./middleware/params');
 const redactUrl = require('./utils/redactUrl');
 const getDb = require('./utils/database');
+const { upgradeFiles } = require('./utils/fileStore');
+const schedule = require('./utils/schedule');
+const { recover } = require('./jobs/update');
+const recovery = require('./jobs/recovery');
+const pending = require('./utils/pending');
+const { logSummary } = require('./utils/summary');
+require('./jobs');
 
 const app = express();
 const PORT = process.env.PORT || 9999;
@@ -128,13 +135,28 @@ app.use('/api', (error, req, res, next) => {
 // Migrate before serving, so that a failure stops the start and is seen
 if (require.main === module) {
     getDb();
+    upgradeFiles();
     if (!process.env.DOCKWATCH_API_KEY || process.env.DOCKWATCH_API_KEY === 'dockwatch') {
         console.warn('WARNING: DOCKWATCH_API_KEY is the public default. Set your own key.');
     }
 }
 
-app.listen(PORT, () => {
+// Express passes a listen error to this callback
+app.listen(PORT, (error) => {
+    if (error) {
+        console.error(`Dockwatch Agent cannot listen on port ${PORT}: ${error.message}`);
+        // Tests load this module in parallel, so only the program itself exits
+        if (require.main === module) process.exit(1);
+        return;
+    }
     console.log(`Dockwatch Agent listening on port ${PORT}`);
+    // First, so that no job sees a container an update left set aside. Neither ever rejects.
+    if (require.main === module) {
+        // Deletes what an earlier version left in it
+        pending.load();
+        const log = schedule.logger('pulls');
+        recover(log).then(() => recovery.start(log)).then(() => logSummary(schedule.logger('summary'))).then(() => schedule.start());
+    }
 });
 
 module.exports = app;

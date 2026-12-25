@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { createRequire } from 'module';
 import crypto from 'node:crypto';
 import { loadApp, lines } from '../helpers/app.mjs';
 
 const t = loadApp();
+const { inOrder } = createRequire(import.meta.url)('../../utils/containerActions.js');
 const JSON_FORMAT = ['--format', '{{json .}}'];
 const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
 const result = (res) => res.body.response.result;
@@ -10,7 +12,7 @@ const ok = (stdout) => () => ({ stdout });
 
 beforeEach(() => {
     t.reset();
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     t.fileStore.writeJsonFile('dependency', {});
 });
 
@@ -162,7 +164,7 @@ describe('container actions', () => {
         t.docker(ok('web\n'));
         const res = await t.post(`/api/docker/container/${action}`, { name: 'web' });
         expect(result(res)).toBe('web\n');
-        expect(t.args()).toEqual([args]);
+        expect(t.actions()).toEqual([args]);
     });
 
     it('pull accepts an image reference and waits up to 15 minutes', async () => {
@@ -180,16 +182,16 @@ describe('container actions', () => {
     });
 
     it.each([[30, '30'], [2, '120']])('stop waits when shutdownDelay is on (%i s)', async (seconds, expected) => {
-        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(md5('web'), seconds);
+        t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(md5('web'), seconds);
         await t.post('/api/docker/container/stop', { name: 'web' });
-        expect(t.args()).toEqual([['container', 'stop', '-t', expected, 'web']]);
-        expect(t.calls[0].opts.timeout).toBeGreaterThanOrEqual(150 * 1000);
+        expect(t.actions()).toEqual([['container', 'stop', '-t', expected, 'web']]);
+        expect(t.calls.at(-1).opts.timeout).toBeGreaterThanOrEqual(150 * 1000);
     });
 
     it('restart stops, starts and returns the start output', async () => {
         t.docker((args) => ({ stdout: `${args[1]}ed\n` }));
         expect(result(await t.post('/api/docker/container/restart', { name: 'web' }))).toBe('started\n');
-        expect(t.args()).toEqual([['container', 'stop', 'web'], ['container', 'start', 'web']]);
+        expect(t.actions()).toEqual([['container', 'stop', 'web'], ['container', 'start', 'web']]);
     });
 
     it.each([
@@ -309,5 +311,92 @@ describe('create/compose (kept from 1.x)', () => {
         const res = await t.get('/api/docker/create/compose?name=web');
         expect(result(res)).toEqual({ services: { web: { image: 'nginx', environment: ['A=1'], ports: ['8080:80'], volumes: ['/a:/b'], restart: 'always' } } });
         expect((await t.get('/api/docker/create/compose')).status).toBe(400);
+    });
+});
+
+describe('a container named by its ID', () => {
+    const ID = 'ab12'.repeat(16);
+    const tick = () => new Promise((resolve) => { setTimeout(resolve, 50); });
+    /** Whether each kind of command may finish, and what an inspect says. */
+    const withContainer = (row) => t.docker((args) => {
+        if (args[1] !== 'inspect') return { stdout: `${args[1]}\n` };
+        return row && [row.Id, row.Name.slice(1)].some((ref) => ref.startsWith(args[2])) ? { stdout: lines(row) } : { code: 1, stderr: `Error: No such container: ${args[2]}` };
+    });
+    const changes = () => t.args().filter((args) => args[1] !== 'inspect');
+    const holdQueue = (name) => {
+        let release;
+        const done = inOrder(name, () => new Promise((resolve) => { release = resolve; }));
+        return () => { release(); return done; };
+    };
+    const send = (action, name) => t.post(`/api/docker/container/${action}`, { name }).then((r) => r);
+
+    describe.each(['start', 'stop', 'restart', 'kill', 'remove'])('%s', (action) => {
+        it.each([
+            ['its full ID', ID, '/web'],
+            ['a short ID', ID.slice(0, 12), '/web'],
+            ['its ID while an update has set it aside', ID, '/web-dwa-old'],
+            ['the name an update has set it aside under', 'web-dwa-old', '/web-dwa-old'],
+            ['its name with a slash', '/web', '/web'],
+        ])('waits for the turn of its name, given %s', async (_, ref, Name) => {
+            withContainer({ Id: ID, Name });
+            const release = holdQueue('web');
+            await tick();
+            const answer = send(action, ref);
+            await tick();
+            expect(changes()).toEqual([]);
+            await release();
+            expect((await answer).status).toBe(200);
+            // Never something else that has the name by now
+            expect(changes()[0].at(-1)).toBe(ref);
+        });
+    });
+
+    it('keeps the order of calls that name it differently', async () => {
+        withContainer({ Id: ID, Name: '/web' });
+        const release = holdQueue('web');
+        const answers = [];
+        for (const [action, ref] of [['stop', ID], ['kill', 'web'], ['remove', ID.slice(0, 12)]]) {
+            answers.push(send(action, ref));
+            await tick();
+        }
+        await release();
+        await Promise.all(answers);
+        expect(changes().map((args) => args[1])).toEqual(['stop', 'kill', 'rm']);
+    });
+
+    it('takes a name that could be an ID for the name', async () => {
+        withContainer({ Id: ID, Name: '/cafe' });
+        const release = holdQueue('cafe');
+        const answer = send('stop', 'cafe');
+        await tick();
+        // Mid-update nothing has the name, and it could be the start of another ID
+        expect(t.args()).toEqual([]);
+        await release();
+        await answer;
+        expect(changes()).toEqual([['container', 'stop', 'cafe']]);
+    });
+
+    it('goes on by what it was given when Docker does not know it', async () => {
+        withContainer(null);
+        expect((await send('stop', 'feed')).body.response.result).toBe('stop\n');
+    });
+
+    it('does not let two that name each other wait for each other', async () => {
+        // Each reference leads to the other's queue
+        t.docker((args) => (args[1] === 'inspect' ? { stdout: lines({ Id: ID, Name: args[2] === 'aa' ? '/bb' : '/aa' }) } : { stdout: 'ok' }));
+        const answers = await Promise.all(['aa', 'bb', 'aa', 'bb'].map((ref) => send('stop', ref)));
+        expect(answers.map((answer) => answer.status)).toEqual([200, 200, 200, 200]);
+    });
+
+    it('does nothing between the stop and the start of a restart', async () => {
+        withContainer({ Id: ID, Name: '/web' });
+        const release = holdQueue('web');
+        const answers = [send('restart', 'web')];
+        await tick();
+        answers.push(send('kill', 'web'));
+        await tick();
+        await release();
+        await Promise.all(answers);
+        expect(changes().map((args) => args[1])).toEqual(['stop', 'start', 'kill']);
     });
 });

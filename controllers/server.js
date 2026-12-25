@@ -1,6 +1,7 @@
 const pkg = require('../package.json');
 const { readLog, logExists, deleteLog, purgeGroup } = require('../utils/logger');
 const { readJsonFile } = require('../utils/fileStore');
+const { runJob } = require('../utils/schedule');
 const { getState, getContainerStats, getOverviewStats, getUsageMetrics } = require('../utils/containerStats');
 
 const fail = (res, error) => {
@@ -50,7 +51,7 @@ const getServerLog = handle('name', viewLog);
 const postLogDelete = handle('log', (log) => JSON.stringify({ deleted: deleteLog(log) }));
 const postLogPurge = handle('group', (group) => JSON.stringify({ deleted: purgeGroup(group) }));
 
-// --- Tasks: only the ones that read something. The agent has no crons. ---
+// --- Tasks: those that read something, and the scheduled jobs ---
 
 const TASKS = {
     processList: getState,
@@ -62,9 +63,22 @@ const TASKS = {
     metrics: getUsageMetrics,
 };
 
-const postTaskRun = handle('task', async (task) => (Object.hasOwn(TASKS, task)
-    ? JSON.stringify(await TASKS[task]())
-    : `Task '${task}' is not supported by dockwatch-agent`));
+const JOB_TASKS = ['state', 'health', 'housekeeper', 'pulls', 'prune', 'stats', 'commands', 'backup'];
+const REFUSALS = { disabled: 'Task is disabled in the settings', running: 'Task is already running' };
+
+// Not waited for: a job can outlast the primary's timeout
+async function startTask(task) {
+    const job = runJob(task, { manual: true });
+    // A job that cannot start says so at once
+    const outcome = await Promise.race([job, new Promise((resolve) => { setImmediate(resolve, 'started'); })]);
+    return `${task} -><br>${REFUSALS[outcome] ?? 'Sending task to background process...'}<br>${task} <-`;
+}
+
+const postTaskRun = handle('task', async (task) => {
+    if (JOB_TASKS.includes(task)) return startTask(task);
+    if (Object.hasOwn(TASKS, task)) return JSON.stringify(await TASKS[task]());
+    return `Task '${task}' is not supported by dockwatch-agent`;
+});
 
 module.exports = {
     getServerPing, getServerTime,

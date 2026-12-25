@@ -26,6 +26,7 @@ describe('overlapping update steps', () => {
         const waiting = new Map();
         cli._setExec((file, args, opts, cb) => {
             const command = args.slice(0, 2).join(' ');
+            if (command === 'container inspect') return setImmediate(cb, null, '', '');
             order.push(command);
             waiting.set(command, () => cb(null, '', ''));
             return { stdin: { on: () => {}, end: () => {} } };

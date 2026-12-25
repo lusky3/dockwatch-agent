@@ -7,7 +7,7 @@ const get = async (route) => (await t.get(db(route))).body.response.result;
 const post = async (route, body) => (await t.post(db(route), body)).body.response.result;
 
 beforeEach(() => {
-    for (const table of ['group_container_links', 'containers', 'groups_', 'notification_links']) t.getDb().prepare(`DELETE FROM ${table}`).run();
+    for (const table of ['container_group_link', 'container_settings', 'container_groups', 'notification_link']) t.getDb().prepare(`DELETE FROM ${table}`).run();
     t.getDb().prepare('DELETE FROM servers WHERE id != 1').run();
 });
 
@@ -47,6 +47,25 @@ describe('servers', () => {
         expect(servers['1']).toMatchObject({ name: 'Renamed', apikey: before });
     });
 
+    it('lets a new server take the name of one removed in the same call', async () => {
+        const a = add('a');
+        const servers = await post('servers', { serverList: { 0: { name: 'a', url: 'http://n', apikey: 'k' }, [a]: { remove: true } } });
+        expect(Object.values(servers).map((s) => s.url)).toContain('http://n');
+    });
+
+    it('refuses a name that is taken, and saves nothing of the call', async () => {
+        const a = add('a');
+        const b = add('b');
+        for (const serverList of [{ [a]: { url: 'http://changed' }, [b]: { name: 'A ' } }, { 0: { name: 'b', url: 'x', apikey: 'k' } }]) {
+            const res = await t.post(db('servers'), { serverList });
+            expect(res.status).toBe(400);
+            expect(res.body).toEqual({ code: 400, error: expect.stringContaining('already in use') });
+        }
+        expect(Object.values(await get('servers')).map((s) => s.url)).not.toContain('http://changed');
+        expect((await t.post(db('servers'), { serverList: { [a]: { name: 'a', url: 'http://a2' } } })).status).toBe(200);
+        expect((await t.post(db('servers'), { serverList: { [a]: { apikey: 'x'.repeat(256) } } })).status).toBe(400);
+    });
+
     it('400 without serverList', async () => {
         expect((await t.post(db('servers'), {})).status).toBe(400);
     });
@@ -70,6 +89,28 @@ describe('container settings', () => {
         const res = await t.post(db('container/update'), { hash: 'abc', blacklist: 1, 'updates = 9 --': 1, hash2: 'x', frequency: 'f' });
         expect(res.status).toBe(200);
         expect(Object.values(await get('containers'))[0]).toMatchObject({ hash: 'abc', updates: 2, frequency: 'f' });
+    });
+
+    it.each([
+        [{ frequency: '1,2,3,4,5,6,7,8,9,10,11 4 * * *' }, 'frequency is longer than 25 characters'],
+        [{ autoRestartFrequency: '1,'.repeat(60) }, 'autoRestartFrequency is longer than 100 characters'],
+        [{ shutdownDelaySeconds: 40000 }, 'shutdownDelaySeconds is not a whole number that can be stored'],
+        [{ updates: 'often' }, 'updates is not a whole number that can be stored'],
+    ])('refuses %j, which upstream cannot store', async (fields, error) => {
+        await post('container/add', { hash: 'abc' });
+        const before = await get('containers');
+        for (const [route, hash] of [['update', 'abc'], ['add', 'def']]) {
+            const res = await t.post(db(`container/${route}`), { hash, ...fields });
+            expect(res.status).toBe(400);
+            expect(res.body).toEqual({ code: 400, error });
+        }
+        expect(await get('containers')).toEqual(before);
+    });
+
+    it('accepts a cron of 25 characters, not counting extra spaces', async () => {
+        await post('container/add', { hash: 'abc' });
+        await post('container/update', { hash: 'abc', frequency: '1,2,3,4,5,6,7,8  4 * * 1-5', updates: '' });
+        expect(Object.values(await get('containers'))[0]).toMatchObject({ frequency: '1,2,3,4,5,6,7,8 4 * * 1-5', updates: 0 });
     });
 
     it('deletes a container row', async () => {
@@ -102,6 +143,18 @@ describe('groups', () => {
         expect((await get('groups'))[0].name).toBe('renamed');
         await post('container/group/delete', { id: groupId });
         expect(await get('groups')).toEqual([]);
+    });
+});
+
+describe('group names', () => {
+    it('refuses a second group with the same hash', async () => {
+        const id = await post('container/group/add', { name: 'media' });
+        await post('group/container/update', { id, name: 'renamed' });
+        const res = await t.post(db('container/group/add'), { name: 'media' });
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ code: 400, error: 'A group was already added with this name' });
+        expect(await get('groups')).toHaveLength(1);
+        expect((await t.post(db('container/group/add'), { name: 'n'.repeat(151) })).status).toBe(400);
     });
 });
 
@@ -147,6 +200,24 @@ describe('notifications', () => {
     });
 });
 
+describe('sender names', () => {
+    const link = (senderName, over = {}) => t.post(db('notification/link/add'), { platformId: 1, triggerIds: [1], platformParameters: {}, senderName, ...over });
+
+    it('have to be unique, as upstream compares them', async () => {
+        const [{ id }] = Object.values((await link('Café')).body.response.result);
+        for (const name of ['Café', 'cafe', 'CAFÉ ']) {
+            const res = await link(name);
+            expect(res.status).toBe(400);
+            expect(res.body.error).toContain('already in use');
+        }
+        expect((await link('other')).status).toBe(200);
+        expect((await t.post(db('notification/link/update'), { linkId: id, senderName: 'Other' })).status).toBe(400);
+        // Its own name is no conflict
+        expect((await t.post(db('notification/link/update'), { linkId: String(id), senderName: 'Café' })).status).toBe(200);
+        expect(Object.values(await get('links')).map((l) => l.name)).toEqual(['Café', 'other']);
+    });
+});
+
 describe('users and settings', () => {
     it('has no users', async () => {
         expect(await get('users')).toEqual([]);
@@ -161,5 +232,44 @@ describe('users and settings', () => {
         expect(await post('setting', { setting: 'cpuThreshold', value: 0 })).toMatchObject({ cpuThreshold: '0' });
         expect((await t.post(db('setting'), { setting: 'x' })).status).toBe(400);
         expect((await t.post(db('settings'), {})).status).toBe(400);
+    });
+
+    it('refuses a default schedule that upstream cannot store, and saves nothing of the call', async () => {
+        const res = await t.post(db('settings'), { newSettings: { memThreshold: '55', updatesFrequency: '1,2,3,4,5,6,7,8,9,10,11 4 * * *' } });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('updatesFrequency is longer than 25 characters');
+        expect((await get('settings')).memThreshold).not.toBe('55');
+    });
+
+    it('shows a primary its own newest migration, and lets it change neither that nor the stored one', async () => {
+        expect(await post('settings', { newSettings: { migration: '031' } })).toMatchObject({ migration: '031' });
+        await post('setting', { setting: 'migration', value: '-1' });
+        expect((await get('settings')).migration).toBe('031');
+        expect(t.getDb().prepare("SELECT value FROM settings WHERE name = 'migration'").get().value).toBe('022');
+    });
+});
+
+describe('names and hashes upstream takes for the same', () => {
+    it('are refused for a setting, with nothing of the call saved', async () => {
+        await post('setting', { setting: 'mySetting', value: 'a' });
+        for (const name of ['MYSETTING', 'mysétting ', 'updatesfrequency', 'Migration']) {
+            const res = await t.post(db('settings'), { newSettings: { mySetting: 'b', [name]: 'c' } });
+            expect(res.status, name).toBe(400);
+            expect(res.body.error).toContain('already in use');
+        }
+        expect((await t.post(db('settings'), { newSettings: { twice: '1', Twice: '2' } })).status).toBe(400);
+        expect(await get('settings')).toMatchObject({ mySetting: 'a' });
+        expect(await get('settings')).not.toHaveProperty('twice');
+        expect((await t.post(db('setting'), { setting: 'mySetting', value: 'c' })).status).toBe(200);
+        t.getDb().prepare("DELETE FROM settings WHERE name = 'mySetting'").run();
+    });
+
+    it('are refused for a container', async () => {
+        await post('container/add', { hash: 'abc' });
+        expect((await t.post(db('container/add'), { hash: 'ABC' })).status).toBe(400);
+        expect((await t.get(db('container/hash?hash=ABC'))).status).toBe(400);
+        // Added again, it is left as it is
+        expect((await t.post(db('container/add'), { hash: 'abc' })).status).toBe(200);
+        expect(Object.values(await get('containers')).map((row) => row.hash)).toEqual(['abc']);
     });
 });

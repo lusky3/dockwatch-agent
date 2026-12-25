@@ -74,7 +74,7 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 | `docker/container/inspect` | JSON string: array of `docker inspect` objects |
 | `docker/container/logs` | string, newlines as `<br>` |
 | `docker/container/{start,stop,restart}` | CLI output; with `dependencies`, a list of log lines |
-| `docker/container/create` | `{Id, Warnings}`, or `{message}` when Docker refuses |
+| `docker/container/create` | `{Id, Warnings}`, or `{message}` when Docker refuses or does not answer within 5 minutes |
 | `docker/create/run` | string: a `docker run` command |
 | `docker/container/shell` | JSON-encoded string of the output |
 | `docker/images/sizes` | JSON string: `[{ID, Size}]` |
@@ -91,6 +91,21 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 | `server/task/run` | JSON string for the tasks below |
 
 ## /api/database/* - 29
+
+Values that a full Dockwatch could not store are refused with code 400: a `frequency` or `updatesFrequency` of more than 25
+characters, an `autoRestartFrequency` or container `hash` of more than 100, a name of more than 150 and a server's `apikey`
+of more than 255.
+
+Numbers must be whole and within these limits:
+
+- -32768 to 32767: `updates`, `restartUnhealthy`, `disableNotifications`, `shutdownDelay`, `shutdownDelaySeconds`, `minAge`,
+  `autoRestart` and `platformId`
+- -2147483648 to 2147483647: `lastUpdateCronTime`
+
+The name of a sender, server or setting is refused if another one has it, and so is a new container `hash`. What differs
+only in case, accents or which emoji it has counts as the same. A new group is refused if the hash of its name is already
+there, which is that of the name another group was added with. Renaming a group does not change its hash, and is not
+checked for the names of others.
 
 ### <span style="display:none;">container/add</span>
 
@@ -787,7 +802,7 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 
 ??? abstract "notification/test"
     Endpoint: `/api/notification/test`<br>
-    Usage: Not available. The agent sends no notifications and answers `400`.
+    Usage: Send the test message of the trigger `name` through one link. An error response carries the code the notification service gave.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
@@ -838,7 +853,7 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 
 ??? abstract "task/run"
     Endpoint: `/api/server/task/run`<br>
-    Usage: Run a task. Supported: `processList`, `pullFile`, `stateFile`, `dependencyFile`, `containersList`, `overviewStats`, `metrics`. Anything else returns a "not supported" result.
+    Usage: Run a task. Supported: `processList`, `pullFile`, `stateFile`, `dependencyFile`, `containersList`, `overviewStats`, `metrics`, which return data, and the jobs `state`, `health`, `housekeeper`, `pulls`, `prune`, `stats`, `commands`, `backup`, which are started in the background unless disabled or already running. Anything else returns a "not supported" result.
     === "POST"
         | Parameter | Type | Required |
         | ----- | ----- | ----- |
