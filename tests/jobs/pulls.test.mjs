@@ -524,6 +524,32 @@ describe('scheduled restarts', () => {
         expect(logged()).toContain('web: not restarted, web must not be stopped: it is paused');
     });
 
+    it.each([
+        ['its restart', () => t.getDb().prepare('UPDATE container_settings SET autoRestart = 0 WHERE hash = ?').run(md5('web')), 'its scheduled restart has been turned off'],
+        ['the task', () => t.getDb().prepare("UPDATE settings SET value = '1' WHERE name = 'taskPullsDisabled'").run(), 'the task has been turned off'],
+    ])('does not restart when %s was turned off while it waited', async (_, turnOff, reason) => {
+        outdated('web', {}, restart);
+        try {
+            await meanwhile(run, turnOff);
+            expect(host.changes()).toEqual([]);
+            expect(logged()).toContain(`web: not restarted, ${reason}`);
+        } finally {
+            t.getDb().prepare("UPDATE settings SET value = '0' WHERE name = 'taskPullsDisabled'").run();
+        }
+    });
+
+    it('does not restart when that was turned off during the update of an earlier container', async () => {
+        outdated('app');
+        outdated('web', { char: 'b' }, restart);
+        host.after = (args) => {
+            if (args[1] === 'pull') t.getDb().prepare('UPDATE container_settings SET autoRestart = 0 WHERE hash = ?').run(md5('web'));
+        };
+        await run();
+        expect(replaced('app')).toBe(true);
+        expect(host.changes()).not.toContainEqual(['container', 'restart', 'web']);
+        expect(logged()).toContain('web: not restarted, its scheduled restart has been turned off');
+    });
+
     it('starts a container that was stopped before', async () => {
         outdated('web', { running: false }, restart);
         await run();

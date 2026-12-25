@@ -67,18 +67,26 @@ function writePullEntry(name, regctlDigest, imageDigest) {
 
 // --- Steps for one container ---
 
-async function restart(name, log) {
+/** Whether the job has been turned off since it started. */
+const isOff = () => isDisabled(SCHEDULES.pulls, getSettings());
+
+/** Why `name` must not be restarted now, or null. The settings last, as someone may just have changed them. */
+async function restartHold(name) {
     const blocker = await stopBlocker(name);
+    if (blocker) return blocker;
+    if (isOff()) return 'the task has been turned off';
+    return truthy(getContainerRow(name)?.autoRestart) ? null : 'its scheduled restart has been turned off';
+}
+
+async function restart(name, log) {
+    const blocker = await restartHold(name);
     if (blocker) return log(`${name}: not restarted, ${blocker}`);
     log(`${name}: scheduled restart`);
-    for (const result of await restartWithDependencies(name, () => stopBlocker(name))) {
+    for (const result of await restartWithDependencies(name, () => restartHold(name))) {
         if (result.skipped) log(`${result.name}: not restarted, ${result.error}`);
         else log(result.ok ? `restarted ${result.name}` : `restart of ${result.name} failed: ${reasonOf(result.error)}`);
     }
 }
-
-/** Whether the job has been turned off since it started. */
-const isOff = () => isDisabled(SCHEDULES.pulls, getSettings());
 
 /** Why the saved settings, as they are now, do not let `name` be updated to an image, or null. */
 function settingsHold(name, image, age) {
