@@ -48,9 +48,9 @@ function writeSql(copy, dir, log) {
 /** Writes the backup into `dir` and returns its size in bytes. */
 async function copyInto(dir, log) {
     const copy = path.join(dir, 'dockwatch.db');
-    const deadline = Date.now() + COPY_TIMEOUT_MS;
+    const deadline = performance.now() + COPY_TIMEOUT_MS;
     // Called after every 100 pages. While another process has the database locked, SQLite tries again for ever.
-    const progress = () => { if (Date.now() > deadline) throw new Error('the copy of the database took too long'); };
+    const progress = () => { if (performance.now() > deadline) throw new Error('the copy of the database took too long'); };
     await getDb().backup(copy, { progress });
     writeSql(copy, dir, log);
     for (const name of FILES.map(fileName)) {

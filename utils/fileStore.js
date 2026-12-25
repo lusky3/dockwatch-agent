@@ -71,7 +71,7 @@ function replaceFile(fp, text) {
     }
 }
 
-/** Makes a rename last through a power cut. Not every file system can, which is no reason to refuse updates. */
+/** Makes a rename or removal last through a power cut. Not every file system can, which is no reason to refuse updates. */
 function flushDirectory(dir) {
     let fd;
     try {
@@ -86,7 +86,10 @@ function flushDirectory(dir) {
 
 /** Writes one of the agent's own records in CONFIG_DIR, for its eyes only, or removes it when it is null. The file is never half written. */
 function writeRecord(file, record) {
-    if (!record) return fs.rmSync(file, { force: true });
+    if (!record) {
+        fs.rmSync(file, { force: true });
+        return flushDirectory(CONFIG_DIR);
+    }
     fs.mkdirSync(CONFIG_DIR, { recursive: true });
     const fd = fs.openSync(`${file}.tmp`, 'w', 0o600);
     try {

@@ -150,12 +150,22 @@ it('builds under a name that the retention and the daily check ignore', async ()
     expect(all()).not.toContain(path.join('20260115', during));
 });
 
+it('is not given up on because the clock is set forward', async () => {
+    const copy = t.getDb().backup.bind(t.getDb());
+    vi.spyOn(t.getDb(), 'backup').mockImplementation((file, { progress }) => {
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86_400_000);
+        return copy(file, { progress: () => { progress(); return 100; } });
+    });
+    expect(payload(await backup())).toMatchObject({ status: 'success' });
+});
+
 it('gives up on a database that stays locked, and leaves nothing behind', async () => {
-    let time = Date.now();
-    vi.spyOn(Date, 'now').mockImplementation(() => time += 60_000);
+    let time = performance.now();
+    vi.spyOn(performance, 'now').mockImplementation(() => time += 60_000);
     vi.spyOn(t.getDb(), 'backup').mockImplementation(async (_, { progress }) => {
         for (let i = 0; i < 100; i += 1) progress({ totalPages: 5, remainingPages: 5 });
     });
     expect(payload(await backup())).toMatchObject({ status: 'failed' });
+    expect(log.mock.calls.join('\n')).toContain('took too long');
     expect(fs.readdirSync(day)).toEqual([]);
 });
