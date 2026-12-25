@@ -16,6 +16,7 @@ on:
       - "tests/sandbox/**"
       - "tests/contract/**"
       - "tests/integration-dind/**"
+      - "tests/swap/**"
       - ".github/workflows/sandbox.yml"
   pull_request:
     branches: [main]
@@ -32,6 +33,7 @@ on:
       - "tests/sandbox/**"
       - "tests/contract/**"
       - "tests/integration-dind/**"
+      - "tests/swap/**"
       - ".github/workflows/sandbox.yml"
 
 permissions:
@@ -100,6 +102,11 @@ jobs:
         env:
           IMAGE: dockwatch-agent:test
         run: bash tests/integration-dind/run.sh
+
+      - name: Swap the agent for a full Dockwatch on the same volume
+        env:
+          IMAGE: dockwatch-agent:test
+        run: bash tests/swap/run.sh
 
       - name: Show agent logs on failure
         if: failure()
