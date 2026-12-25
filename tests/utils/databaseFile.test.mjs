@@ -281,36 +281,50 @@ it('a -wal file that a deleted old database left does not stop the start', () =>
     expect(warnings()).toContain(`${legacy()}-wal`);
 });
 
-// A program elsewhere, as its own directory counts
+// The program in a directory of its own, with another one for the /config of the image
 const install = () => {
     const root = path.join(dir, 'app');
     fs.cpSync(path.join(REPO, 'utils'), path.join(root, 'utils'), { recursive: true });
     fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(root, 'node_modules'));
+    const file = path.join(root, 'utils', 'databaseFile.js');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace("= '/config'", `= '${image()}'`));
     return root;
+};
+const image = () => path.join(dir, 'image');
+const program = () => path.join(dir, 'app', 'config');
+/** Runs `use` with another CONFIG_PATH. */
+const withConfig = (name, use) => {
+    const first = dir;
+    dir = path.join(first, name);
+    try {
+        return use();
+    } finally {
+        dir = first;
+    }
 };
 
 describe('an old database where 2.0 had it with other paths', () => {
     it('is found in the directory of the program, where 2.0 kept it whatever CONFIG_PATH was', () => {
         const root = install();
-        writeV2(path.join(root, 'config', 'dockwatch.db')).close();
+        writeV2(path.join(program(), 'dockwatch.db')).close();
         expectV2Data(open(undefined, root));
         expect(files()).toEqual(['dockwatch.db']);
     });
 
     it('counts before another old one, which is named', () => {
         const root = install();
-        writeV2(path.join(root, 'config', 'dockwatch.db')).close();
+        writeV2(path.join(program(), 'dockwatch.db')).close();
         writeV2(legacy(), "UPDATE settings SET value = 'other' WHERE key = 'serverName'").close();
         const db = open(undefined, root);
         expect(settingsOf(db).serverName).not.toBe('other');
         expect(warnings()).toContain(legacy());
     });
 
-    it('is found above the directory of DB_PATH, where the image of 2.0 kept it', () => {
-        const file = path.join(dir, 'image', 'database', 'dockwatch.db');
-        writeV2(path.join(dir, 'image', 'dockwatch.db')).close();
-        expectV2Data(open(file));
-        expect(fs.existsSync(file)).toBe(true);
+    it.each([undefined, 'dockwatch.db', 'database/dockwatch.db'])('is moved from where the image had it to CONFIG_PATH, with a DB_PATH of an image or none (%s)', (name) => {
+        const root = install();
+        writeV2(path.join(image(), 'dockwatch.db')).close();
+        expectV2Data(open(name && path.join(image(), name), root));
+        expect(files()).toEqual(['dockwatch.db']);
     });
 
     it('is found when DB_PATH is a new one', () => {
@@ -321,8 +335,10 @@ describe('an old database where 2.0 had it with other paths', () => {
 
 describe('the current database, when the paths change after the upgrade', () => {
     const other = () => path.join(dir, 'elsewhere', 'my.db');
-    const setName = (value, file) => open(file).prepare("UPDATE settings SET value = ? WHERE name = 'serverName'").run(value);
-    const nameAt = (file) => settingsOf(open(file)).serverName;
+    const third = () => path.join(dir, 'third', 'my.db');
+    const record = () => path.join(dir, 'database-location.json');
+    const setName = (value, file, root) => open(file, root).prepare("UPDATE settings SET value = ? WHERE name = 'serverName'").run(value);
+    const nameAt = (file, root) => settingsOf(open(file, root)).serverName;
 
     beforeEach(() => {
         writeV2(legacy()).close();
@@ -330,33 +346,47 @@ describe('the current database, when the paths change after the upgrade', () => 
         warn.mockClear();
     });
 
-    it('is moved to a new DB_PATH, not the one of 2.0', () => {
+    it('is moved from the default to a new DB_PATH, not the one of 2.0', () => {
         expect(nameAt(other())).toBe('current');
         expect(nameAt(other())).toBe('current');
         expect(warnings()).toBe('');
     });
 
-    it('is found from a new CONFIG_PATH through the old database, which says where it went', () => {
-        const root = install();
-        writeV2(path.join(root, 'config', 'dockwatch.db')).close();
-        const first = dir;
-        dir = path.join(first, 'one');
-        open(undefined, root).prepare("UPDATE settings SET value = 'moved on' WHERE name = 'serverName'").run();
-        dir = path.join(first, 'two');
-        const { serverName } = settingsOf(open(undefined, root));
-        dir = first;
-        expect(serverName).toBe('moved on');
+    it.each([[true, undefined], [false, undefined], [true, 'third'], [false, 'third']])('is moved from a DB_PATH of its own (an old one of 2.0 there: %s) to %s', (old, to) => {
+        for (const file of [record(), target(), ...old ? [] : [legacy()]]) fs.rmSync(file);
+        setName('custom', other());
+        expect(nameAt(to && third())).toBe('custom');
+        expect(nameAt(to && third())).toBe('custom');
     });
 
-    it('is found again over several moves, and back', () => {
-        setName('second', other());
-        const third = path.join(dir, 'third', 'my.db');
+    it('is found from a new CONFIG_PATH, from any before', () => {
+        const root = install();
+        writeV2(path.join(program(), 'dockwatch.db')).close();
+        withConfig('one', () => setName('first', undefined, root));
+        expect(withConfig('two', () => nameAt(undefined, root))).toBe('first');
+        withConfig('two', () => setName('second', undefined, root));
+        expect(withConfig('three', () => nameAt(undefined, root))).toBe('second');
+        // Not the one that was left there
+        expect(() => withConfig('one', () => open(undefined, root))).toThrow('more than one');
+        fs.rmSync(path.join(dir, 'one', 'database'), { recursive: true });
+        withConfig('three', () => setName('last', undefined, root));
+        expect(withConfig('one', () => nameAt(undefined, root))).toBe('last');
+    });
+
+    it('is moved to a new CONFIG_PATH from the /config of the image', () => {
+        const root = install();
+        withConfig('image', () => setName('in the image', undefined, root));
         fs.rmSync(target());
-        expect(nameAt(third)).toBe('second');
-        setName('third', third);
-        // Nothing is where it belongs now, but the notes lead there
-        expect(nameAt()).toBe('third');
-        expect(nameAt()).toBe('third');
+        fs.rmSync(record());
+        fs.rmSync(legacy());
+        expect(nameAt(undefined, root)).toBe('in the image');
+    });
+
+    it('is moved back to where it was, if nothing is there now', () => {
+        setName('second', other());
+        fs.rmSync(target());
+        expect(nameAt()).toBe('second');
+        expect(nameAt()).toBe('second');
     });
 
     it('stops the start when DB_PATH leads back to one that was moved, and names both', () => {
@@ -366,8 +396,9 @@ describe('the current database, when the paths change after the upgrade', () => 
             expect(() => open()).toThrow(other());
         }
         expect(nameAt(other())).toBe('newer');
-        // Without the note it is used
-        fs.rmSync(`${target()}.moved`);
+        // As the message says
+        fs.rmSync(record());
+        expect(nameAt()).toBe('current');
         expect(nameAt()).toBe('current');
     });
 
@@ -375,39 +406,55 @@ describe('the current database, when the paths change after the upgrade', () => 
         writeV2(other()).close();
         expect(() => open(other())).toThrow(target());
         expect(() => open(other())).toThrow(other());
-        fs.renameSync(target(), `${target()}.not-used`);
+        fs.rmSync(record());
         expectV2Data(open(other()));
     });
 
-    it('stops the start when it is gone, instead of taking the one of 2.0 again', () => {
-        fs.renameSync(target(), `${target()}.gone`);
-        for (const file of [undefined, other()]) {
-            expect(() => open(file)).toThrow(`${legacy()}.moved`);
-            expect(fs.existsSync(file ?? target())).toBe(false);
-        }
-        fs.rmSync(`${legacy()}.moved`);
+    it.each([
+        ['gone', () => fs.renameSync(target(), `${target()}.gone`)],
+        ['empty', () => fs.writeFileSync(target(), '')],
+        ['damaged', () => fs.writeFileSync(target(), 'x'.repeat(5000))],
+    ])('stops the start when it is %s, instead of taking the one of 2.0 again', (_, harm) => {
+        harm();
+        expect(() => open()).toThrow(target());
+        expect(() => open(other())).toThrow(target());
+        expect(() => open(other())).toThrow(record());
+        expect(fs.existsSync(other())).toBe(false);
+        fs.rmSync(record());
+        fs.rmSync(target(), { force: true });
         expectV2Data(open());
     });
 
-    it('stops the start when there are two of them', () => {
-        fs.mkdirSync(path.dirname(other()));
-        fs.copyFileSync(target(), other());
-        fs.writeFileSync(`${legacy()}.moved`, JSON.stringify({ to: 'elsewhere/my.db', changed: 0 }));
-        const third = path.join(dir, 'third.db');
-        expect(() => open(third)).toThrow(target());
-        expect(() => open(third)).toThrow(other());
+    it('is found if it still needs a later migration', () => {
+        const isCurrent = (db) => Boolean(db.prepare("SELECT 1 FROM migrations WHERE name = '004'").get());
+        const migrate = (db) => db.prepare("INSERT INTO migrations (name) VALUES ('004')").run();
+        const { prepare } = require('../../utils/databaseFile.js');
+        getDb._close();
+        // Found by the record, and without one where it is by default
+        for (const file of [other(), third()]) {
+            prepare(file, { isCurrent, migrate });
+            const db = new Database(file, { readonly: true });
+            expect(settingsOf(db).serverName).toBe('current');
+            expect(isCurrent(db)).toBe(true);
+            db.close();
+            fs.rmSync(record());
+        }
+    });
+
+    it('is found without a record too, also if it does not say when it was made', () => {
+        open().prepare('UPDATE migrations SET applied_at = NULL').run();
+        fs.rmSync(record());
+        expect(nameAt(other())).toBe('current');
+        expect(nameAt(other())).toBe('current');
+        expect(warnings()).toBe('');
     });
 
     it('is still found after its volume was mounted elsewhere', () => {
         getDb._close();
-        const moved = path.join(dir, 'moved');
-        fs.mkdirSync(moved);
-        for (const name of ['dockwatch.db', 'dockwatch.db.moved', 'database']) fs.renameSync(path.join(dir, name), path.join(moved, name));
-        const first = dir;
-        dir = moved;
-        const found = nameAt();
-        dir = first;
-        expect(found).toBe('current');
+        fs.mkdirSync(path.join(dir, 'moved'));
+        for (const name of ['dockwatch.db', 'database-location.json', 'database']) fs.renameSync(path.join(dir, name), path.join(dir, 'moved', name));
+        expect(withConfig('moved', () => nameAt())).toBe('current');
+        expect(withConfig('moved', () => nameAt(path.join(dir, 'my.db')))).toBe('current');
     });
 
     it.each(['before', 'after'])('is not lost when a move is interrupted %s it is in place', (when) => {
@@ -427,40 +474,50 @@ describe('the current database, when the paths change after the upgrade', () => 
         expect(nameAt()).toBe('newer');
     });
 
-    it('is used with a warning if no note can be left', () => {
-        fs.rmSync(`${legacy()}.moved`);
-        fs.mkdirSync(`${target()}.moved.new`);
+    it.each(['', '{"database": "data', '{}', 'null'])('is used with a warning if the record is damaged, which is then repaired (%j)', (text) => {
+        fs.writeFileSync(record(), text);
+        // It may be anywhere
+        expect(() => open(other())).toThrow(record());
+        expect(nameAt()).toBe('current');
+        expect(warnings()).toContain(record());
+        warn.mockClear();
         expect(nameAt(other())).toBe('current');
-        expect(warnings()).toContain(`${target()}.moved`);
+        expect(warnings()).toBe('');
+    });
+
+    it('is used with a warning if the record cannot be written', () => {
+        fs.rmSync(record());
+        fs.mkdirSync(`${record()}.new`);
+        expect(nameAt()).toBe('current');
+        expect(warnings()).toContain(record());
     });
 });
 
 describe('an old database that cannot be read', () => {
-    const spare = () => path.join(dir, 'image', 'dockwatch.db');
-    const file = () => path.join(dir, 'image', 'database', 'dockwatch.db');
     const broken = (at) => {
         fs.mkdirSync(path.dirname(at), { recursive: true });
         fs.writeFileSync(at, 'x'.repeat(5000));
     };
 
     it('is only named if another one is used', () => {
-        writeV2(spare()).close();
+        const root = install();
+        writeV2(path.join(program(), 'dockwatch.db')).close();
         broken(legacy());
-        expectV2Data(open(file()));
+        expectV2Data(open(undefined, root));
         expect(warnings()).toContain(legacy());
     });
 
-    it('is only named if there is a current one', () => {
+    it('does not matter if there is a current one', () => {
         open().prepare("UPDATE settings SET value = 'current' WHERE name = 'serverName'").run();
         broken(legacy());
         expect(settingsOf(open(path.join(dir, 'my.db'))).serverName).toBe('current');
-        expect(warnings()).toContain(legacy());
     });
 
     it('stops the start if it is the one 2.0 used', () => {
-        broken(spare());
+        const root = install();
+        broken(path.join(program(), 'dockwatch.db'));
         writeV2(legacy()).close();
-        expect(() => open(file())).toThrow(spare());
+        expect(() => open(undefined, root)).toThrow(path.join(program(), 'dockwatch.db'));
     });
 });
 
@@ -494,7 +551,7 @@ describe('an old database that was used again after the move', () => {
         expect(warnings()).toBe('');
         // Nor one that was copied by hand
         const byHand = path.join(dir, 'by-hand.db');
-        fs.rmSync(`${target()}.moved`);
+        fs.rmSync(path.join(dir, 'database-location.json'));
         fs.copyFileSync(other, byHand);
         open(byHand);
         expect(warnings()).toBe('');

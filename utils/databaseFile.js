@@ -5,16 +5,20 @@ const Database = require('better-sqlite3');
 const fs = require('node:fs');
 const path = require('node:path');
 const { CONFIG_DIR, followLinks, keepAccess, replaceFile } = require('./fileStore');
+const { name: UPSTREAM_TABLES } = require('./migrations/003_upstream_sqlite');
+
+// Where settings and databases may be: here, in the program's own directory (2.0
+// without a DB_PATH, whatever CONFIG_PATH was), and in the image
+const PROGRAM_DIR = path.join(__dirname, '..', 'config');
+const IMAGE_DIR = '/config';
+const DIRS = [CONFIG_DIR, PROGRAM_DIR, IMAGE_DIR];
 
 // Where upstream Dockwatch looks for a database to import
-const DEFAULT_FILE = path.join(CONFIG_DIR, 'database', 'dockwatch.db');
-// Where versions before 2.1 kept it. Without a DB_PATH that was in the program's
-// own directory, whatever CONFIG_PATH was.
-const OLD_FILE = path.join(CONFIG_DIR, 'dockwatch.db');
-const PROGRAM_DIR = path.join(__dirname, '..', 'config');
-const PROGRAM_FILE = path.join(PROGRAM_DIR, 'dockwatch.db');
-// Where the current one may be, if DB_PATH or CONFIG_PATH is new
-const CURRENT_FILES = [DEFAULT_FILE, path.join(PROGRAM_DIR, 'database', 'dockwatch.db')];
+const defaultIn = (dir) => path.join(dir, 'database', 'dockwatch.db');
+// Where versions before 2.1 kept it
+const oldIn = (dir) => path.join(dir, 'dockwatch.db');
+const DEFAULT_FILE = defaultIn(CONFIG_DIR);
+const OLD_FILE = oldIn(CONFIG_DIR);
 
 const warn = (message) => console.warn(`WARNING: ${message}`);
 
@@ -28,11 +32,11 @@ function isMounted(file) {
     }
 }
 
-/** The database to use. DB_PATH may still be what the old image set, when a tool copied its environment. */
+/** The database to use. DB_PATH may still be what an image set, when a tool copied its environment. */
 function databasePath() {
     const configured = process.env.DB_PATH;
-    const isDefault = !configured || [OLD_FILE, DEFAULT_FILE].some((file) => path.resolve(file) === path.resolve(configured));
-    if (!isDefault) return followLinks(configured);
+    const defaults = [CONFIG_DIR, IMAGE_DIR].flatMap((dir) => [defaultIn(dir), oldIn(dir)]);
+    if (configured && !defaults.some((file) => path.resolve(file) === path.resolve(configured))) return followLinks(configured);
     if (!fs.existsSync(DEFAULT_FILE) && isMounted(OLD_FILE)) {
         // Moved, it would be gone with the container
         warn(`${OLD_FILE} is mounted as a single file, so the database stays there. A full Dockwatch cannot import it from there. Mount ${CONFIG_DIR} as a directory.`);
@@ -41,47 +45,10 @@ function databasePath() {
     return followLinks(DEFAULT_FILE);
 }
 
-/** Where an older version may have left the database that belongs at `file`. What it would have used comes first. */
-function oldFiles(file) {
-    const configured = process.env.DB_PATH;
-    const places = [OLD_FILE, PROGRAM_FILE];
-    // As the images set it: /config/dockwatch.db before, /config/database/dockwatch.db now
-    if (!configured) places.reverse();
-    else if (path.basename(path.dirname(path.resolve(configured))) === 'database') places.unshift(path.join(path.dirname(path.resolve(configured)), '..', 'dockwatch.db'));
-    return otherThan(file, places);
-}
-
 const real = (file) => followLinks(path.resolve(file));
 const otherThan = (file, places) => [...new Set(places.map((place) => path.resolve(place)))].filter((place) => real(place) !== real(file));
-
-// When a database is moved, a note next to the one that stays says where to. The
-// path in it is relative, as the volume may be mounted elsewhere the next time.
-const noteOf = (file) => `${real(file)}.moved`;
-
-/** @returns {{to: string, changed: number, pending: boolean}|null} */
-function readNote(file) {
-    const note = noteOf(file);
-    if (!fs.existsSync(note)) return null;
-    try {
-        const { to, changed, pending } = JSON.parse(fs.readFileSync(note, 'utf8'));
-        return { to: real(path.resolve(path.dirname(note), to)), changed: Number(changed) || 0, pending: Boolean(pending) };
-    } catch (error) {
-        throw new Error(`${note} cannot be read (${error.message}). It says where the database went. Correct it, or delete it to use ${file}.`);
-    }
-}
-
-/** @param {boolean} pending  whether the database is not in its new place yet */
-function writeNote(file, to, pending) {
-    const note = noteOf(file);
-    try {
-        replaceFile(note, JSON.stringify({ to: path.relative(path.dirname(note), real(to)), changed: lastChange(file), pending }));
-    } catch (error) {
-        warn(`${note} could not be written (${error.message}). It would say that the database is now ${to}. If you change DB_PATH or CONFIG_PATH, check which one is used.`);
-    }
-}
-
-/** In whole seconds, as SQLite stores times. */
-const lastChange = (file) => Math.floor(Math.max(...[file, `${file}-wal`].map((name) => fs.statSync(name, { throwIfNoEntry: false })?.mtimeMs ?? 0)) / 1000);
+/** Where 2.0 may have left its database. What it would have used comes first. */
+const oldFiles = (file) => otherThan(file, [PROGRAM_DIR, IMAGE_DIR, CONFIG_DIR].map(oldIn));
 
 const tablesOf = (db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all().map((row) => row.name);
 
@@ -108,8 +75,8 @@ function kindOf(db, file) {
 /** A -wal or -journal file whose database is gone. */
 const orphanOf = (file) => (fs.existsSync(file) ? undefined : ['-wal', '-journal'].map((end) => file + end).find((side) => fs.existsSync(side)));
 
-function withDatabase(file, use) {
-    const db = new Database(file, { fileMustExist: true });
+function withDatabase(file, use, options) {
+    const db = new Database(file, { fileMustExist: true, ...options });
     try {
         return use(db);
     } catch (error) {
@@ -217,10 +184,8 @@ function build(file, source, keep, migrate) {
     });
     sync(fresh);
 
-    const moved = source && source !== file;
     const kept = keep ? keepCopy(file) : null;
     try {
-        if (moved) writeNote(source, file, true);
         put(fresh, file);
     } catch (error) {
         // Not one more copy at each start
@@ -228,9 +193,6 @@ function build(file, source, keep, migrate) {
         removeWithSideFiles(fresh);
         throw error;
     }
-    if (moved) writeNote(source, file, false);
-    // It is here again
-    fs.rmSync(noteOf(file), { force: true });
     return kept;
 }
 
@@ -245,81 +207,129 @@ function inspect(file) {
     return null;
 }
 
-/** Whether the database in use up to now can be at `file`: made by the agent, and up to date. */
-const isLive = (file, isCurrent) => fs.existsSync(file) && withDatabase(file, (db) => kindOf(db, file) === 'agent' && isCurrent(db));
+/** Whether the agent made it, or moved it here, in 2.1 or later. Newer migrations may be missing. */
+const isLive = (file) => fs.existsSync(file) && withDatabase(file, (db) => kindOf(db, file) === 'agent' && movedAt(db) !== undefined, { readonly: true });
 
-/** Where the notes lead to from `file`, which is `file` itself without one. */
-function follow(file, isCurrent) {
-    const seen = [real(file)];
-    for (let note = readNote(file); note; note = readNote(note.to)) {
-        // The move did not get that far
-        if (note.pending && !isLive(note.to, isCurrent)) break;
-        // Back where it was, but the note there was not deleted any more
-        if (note.to === seen[0]) return note.to;
-        if (seen.includes(note.to)) break;
-        seen.push(note.to);
-    }
-    return seen.at(-1);
+/** When a database of 2.0 became this one, in seconds. Undefined if it did not, null if it does not say. */
+function movedAt(db) {
+    if (!tablesOf(db).includes('migrations')) return undefined;
+    return db.prepare("SELECT CAST(strftime('%s', applied_at) AS INTEGER) FROM migrations WHERE name = ?").pluck().get(UPSTREAM_TABLES);
 }
 
-const chooseOne = (files) => `Set DB_PATH to the one to use. If that is not enough, rename the other${files.length > 2 ? 's' : ''}, and delete the .moved file next to the one to use, if there is one.`;
+// After each start, a file in CONFIG_DIR says where the database is, for when DB_PATH
+// or CONFIG_PATH is changed. Paths in that directory are relative, as it may be a
+// volume that is mounted elsewhere the next time.
+const recordIn = (dir) => path.join(dir, 'database-location.json');
 
-/** The current database, if it is not at `file` but where it was before the paths were changed. */
-function findCurrent(file, kind, isCurrent) {
-    const places = [file, ...oldFiles(file), ...otherThan(file, CURRENT_FILES)];
-    const ends = new Map(places.map((place) => [place, follow(place, isCurrent)]));
-    const live = [];
-    const broken = [];
-    for (const end of new Set(ends.values())) {
-        try {
-            if (end !== real(file) && isLive(end, isCurrent)) live.push(end);
-        } catch (error) {
-            broken.push([end, error]);
-        }
+/** @returns {{file: string, database: string, movingTo?: string}|null} */
+function readRecord(dir) {
+    const file = recordIn(dir);
+    if (!fs.existsSync(file)) return null;
+    try {
+        const { database, movingTo } = JSON.parse(fs.readFileSync(file, 'utf8'));
+        return { file, database: real(path.resolve(dir, database)), movingTo: movingTo && real(path.resolve(dir, movingTo)) };
+    } catch (error) {
+        throw new Error(`${file}, which says where the database is, cannot be read (${error.message}). Set DB_PATH to where the database is, or delete ${file} to go on without it.`);
     }
-    if (live.length > 1 || (live.length && kind === 'agent')) {
-        const all = kind === 'agent' ? [file, ...live] : live;
-        throw new Error(`there is more than one database: ${all.join(' and ')}. ${chooseOne(all)}`);
-    }
-    for (const [end, error] of live.length ? broken : []) warn(`${end} cannot be used, and is not needed: ${error.message}`);
-    if (live.length) return live[0];
-
-    // One of 2.0 was put there on purpose
-    if (kind === 'agent' && ends.get(file) === real(file)) return null;
-    const [gone] = [...ends].filter(([place, end]) => end !== real(place));
-    if (gone) {
-        throw new Error(`the database was moved from ${gone[0]} to ${gone[1]}, but there is no current one there. Put it back, or set DB_PATH to where it is now. `
-            + `To go on with the older one at ${gone[0]}, or with a new one if that is gone too, delete ${noteOf(gone[0])}.`);
-    }
-    // It may be the current one
-    const lost = broken.find(([end]) => CURRENT_FILES.map(real).includes(end));
-    if (lost) throw lost[1];
-    return null;
 }
 
-/** The database of an older version to use. One that 2.0 would have used stops the start if it is broken. */
-function findOld(file) {
+function writeRecord(dir, database, movingTo) {
+    const pathIn = (file) => {
+        const relative = path.relative(real(dir), real(file));
+        return relative.startsWith('..') ? real(file) : relative;
+    };
+    const text = JSON.stringify({ database: pathIn(database), movingTo: movingTo && pathIn(movingTo) });
+    const file = recordIn(dir);
+    try {
+        if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== text) replaceFile(file, text);
+    } catch (error) {
+        warn(`${file} could not be written (${error.message}). It would say that the database is ${database}. If you change DB_PATH or CONFIG_PATH, check which one is used.`);
+    }
+}
+
+/** The CONFIG_DIR that a database belongs to by default. */
+const homeOf = (database) => path.dirname(path.basename(path.dirname(database)) === 'database' ? path.dirname(database) : database);
+
+/** The last place, if a database was moved on from where the record says with another CONFIG_PATH. */
+function followRecords(record) {
+    const seen = [];
+    for (let next = record; next && !seen.includes(next.database); next = readRecord(homeOf(next.database))) {
+        seen.push(next.database);
+        record = next;
+    }
+    return record;
+}
+
+function firstRecord(file, kind) {
+    try {
+        const own = readRecord(CONFIG_DIR);
+        // One of another directory does not count against a database that is in place
+        if (own || kind === 'agent') return own;
+    } catch (error) {
+        if (kind !== 'agent') throw error;
+        warn(`${error.message} The one at ${file} is used.`);
+        return null;
+    }
+    return DIRS.map(readRecord).find(Boolean) ?? null;
+}
+
+/** The database in use up to now, if the records say it is not at `file`. Throws if it is not clear which one that is. */
+function findRecorded(file, kind) {
+    const first = firstRecord(file, kind);
+    // The move was complete, but not recorded any more
+    if (!first || (first.movingTo === real(file) && isLive(file))) return null;
+    const { file: record, database } = followRecords(first);
+    if (database === real(file) && kind === 'agent') return null;
+
+    let problem = 'there is none';
+    try {
+        if (fs.existsSync(database) && withDatabase(database, (db) => kindOf(db, database)) === 'agent') problem = null;
+    } catch (error) {
+        problem = `it cannot be used: ${error.message}`;
+    }
+    if (problem) {
+        throw new Error(`${record} says that the database is ${database}, but ${problem}. Put it back. If it is somewhere else now, or to go on without it, set DB_PATH to the one to use and delete ${record}. `
+            + 'If none is there then, the agent takes one of an earlier version, or starts with a new one.');
+    }
+    if (kind === 'agent') {
+        throw new Error(`there is more than one database: ${file}, and ${database}, which was used last (${record}). `
+            + `To go on with ${database}, set DB_PATH to it, or rename ${file} to have it moved there. To use ${file} instead, delete ${record}.`);
+    }
+    return database;
+}
+
+/** A database to use when there is no record. One that would have been used stops the start if it is broken. */
+function findUnrecorded(file) {
+    const current = otherThan(file, DIRS.map(defaultIn));
     let chosen = null;
-    for (const old of oldFiles(file)) {
+    for (const place of [...current, ...oldFiles(file)]) {
+        // One of 2.0 is only what is left of a current one
+        if (current.includes(chosen) && !current.includes(place)) break;
         try {
-            if (!inspect(old)) continue;
+            if (!inspect(place) || (current.includes(place) && !isLive(place))) continue;
         } catch (error) {
             if (!chosen) throw error;
-            warn(`${old} cannot be used, and is not needed: ${error.message}`);
+            warn(`${place} cannot be used, and is not needed: ${error.message}`);
             continue;
         }
-        if (chosen) warn(`there is more than one old database. ${chosen} is used, and not ${old}.`);
-        chosen ??= old;
+        if (chosen) warn(`there is more than one old database. ${chosen} is used, and not ${place}.`);
+        chosen ??= place;
     }
     return chosen;
 }
 
-/** Throws if the database at `file` was moved elsewhere, and is not the current one any more. */
-function assertNotMoved(file, isCurrent) {
-    const end = follow(file, isCurrent);
-    if (end === real(file)) return;
-    throw new Error(`the database ${file} was moved to ${end}, so it is not the current one. To use ${end}${fs.existsSync(end) ? '' : ', which is not there now'}, set DB_PATH to it. `
-        + `To go on with ${file} as it was then, delete ${noteOf(file)}.`);
+/** Records that the database is at `file` now, also in the other directories that lead to where it was. */
+function recordMove(file, source) {
+    const leadsTo = (dir) => {
+        try {
+            return readRecord(dir)?.database === real(source);
+        } catch {
+            return false;
+        }
+    };
+    const home = source && homeOf(source);
+    const others = source ? [...DIRS, home].filter((dir) => leadsTo(dir) || (DIRS.includes(dir) && dir === home)) : [];
+    for (const dir of new Set([...others, CONFIG_DIR])) writeRecord(dir, file);
 }
 
 /**
@@ -330,14 +340,20 @@ function prepare(file, { isCurrent, migrate }) {
     // SQLite would apply it to the new database, or delete it
     const orphan = orphanOf(file);
     if (orphan) throw new Error(`${orphan} is there without ${file}, which it belongs to. Put that back, or delete ${orphan} to do without it.`);
-    if (fs.existsSync(file) && withDatabase(file, isCurrent)) {
-        assertNotMoved(file, isCurrent);
-        return warnOfLaterUse(file);
-    }
 
     const kind = inspect(file);
-    // The agent's own data is newer than what upstream left there before the agent came
-    const old = findCurrent(file, kind, isCurrent) ?? (kind === 'agent' ? null : findOld(file));
+    const recorded = findRecorded(file, kind);
+    if (kind === 'agent' && withDatabase(file, isCurrent)) {
+        warnOfLaterUse(file);
+        recordMove(file);
+    } else {
+        if (recorded) writeRecord(CONFIG_DIR, recorded, file);
+        // The agent's own data is newer than what upstream left there before the agent came
+        moveOrUpgrade(file, kind, recorded ?? (kind === 'agent' ? null : findUnrecorded(file)), migrate);
+    }
+}
+
+function moveOrUpgrade(file, kind, old, migrate) {
     const kept = build(file, old ?? (kind && file), Boolean(kind), migrate);
     if (old) console.log(`The database was moved from ${old} to ${file}. The old file is kept, and no longer used.`);
     if (kept && kind === 'upstream') {
@@ -347,15 +363,26 @@ function prepare(file, { isCurrent, migrate }) {
     } else if (kept) {
         console.log(`The database ${file} was upgraded. A copy from before was kept as ${kept}.`);
     }
+    recordMove(file, old);
+}
+
+function inUse(file) {
+    try {
+        return isLive(file);
+    } catch {
+        return false;
+    }
 }
 
 /** After going back to 2.0, which writes to the old file, and then coming here again. */
 function warnOfLaterUse(file) {
-    const { at } = withDatabase(file, (db) => db.prepare("SELECT CAST(strftime('%s', MAX(applied_at)) AS INTEGER) AS at FROM migrations").get());
+    const at = withDatabase(file, movedAt) ?? Infinity;
+    const lastChange = (old) => Math.max(...[old, `${old}-wal`].map((name) => fs.statSync(name, { throwIfNoEntry: false })?.mtimeMs ?? 0));
     for (const old of oldFiles(file)) {
-        // As it was when it was moved, perhaps not to here but to where this one comes from
-        const known = Math.max(at, readNote(old)?.changed ?? 0);
-        if (!fs.existsSync(old) || lastChange(old) <= known) continue;
+        // In whole seconds, as SQLite stores times
+        if (!fs.existsSync(old) || Math.floor(lastChange(old) / 1000) <= at) continue;
+        // One that this version used is not from going back
+        if (inUse(old)) continue;
         warn(`${old} was changed or copied after ${file} was made. If an earlier version of the agent has run since, its changes are not used. `
             + `To use them instead of what was set here since: stop the agent, rename ${file}, copy ${old} to ${file} (and ${old}-wal to ${file}-wal, if there is one), and start it. `
             + `To go on with what is set here, and without this warning: rename ${old}.`);

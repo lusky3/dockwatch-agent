@@ -131,7 +131,11 @@ cp -p my.db.replaced-<time> my.db
 
 If you then upgrade once more, the upgrade starts over from a `DB_PATH` of your own. At the usual place the agent goes on with the database it made the first time, does not read what 2.0 changed meanwhile, and warns of this at each start. To use the changes of 2.0 instead, stop the agent, rename `/config/database/dockwatch.db`, copy `/config/dockwatch.db` there (with its `-wal` file, if there is one), and start it. To keep the newer settings, rename `/config/dockwatch.db`.
 
-If you change `DB_PATH` or `CONFIG_PATH` later, the agent moves its current database to the new place. The one it came from stays, with a note next to it (`dockwatch.db.moved`) that says where the database went. If the current database is not where the note says, or more than one could be the current one, the agent does not start, and the log names them and says what to do. This is also so if you delete the database to start over: delete the note, and the 2.0 database with it, or that one is used again.
+### Changing `DB_PATH` or `CONFIG_PATH`
+
+After each start, `database-location.json` in the directory of `CONFIG_PATH` says where the database is. If you change `DB_PATH`, the agent copies the database to the new place and goes on with that. The one it came from stays, and is no longer used. If the recorded database is missing or damaged, or there is already another one in the new place, the agent does not start, and the log names the files and says what to do. This is also so if you delete the database to start over: delete `database-location.json` with it, and `dockwatch.db` in the same directory, or that one from 2.0 is used again.
+
+If you change `CONFIG_PATH`, copy the contents of the old directory to the new one while the agent is stopped. The agent finds a database by itself only in `/config` and in the `config` directory of the program. **It cannot tell that there was one in another directory, or in a volume that is no longer mounted, and starts with a new one.** The other files, such as `commands.json`, are never copied.
 
 Values that Dockwatch's own database cannot hold are changed on the way, and each change is in the agent's log as `[database]`:
 
@@ -254,7 +258,7 @@ volumes:
 | --- | --- | --- |
 | `PORT` | `9999` | Port the agent listens on |
 | `DOCKWATCH_API_KEY` | `dockwatch` | API key for authentication |
-| `DB_PATH` | `./config/database/dockwatch.db` | Path to the SQLite database. [A full Dockwatch](#replacing-the-agent-with-a-full-dockwatch) only finds it at the default. The default of earlier versions, `./config/dockwatch.db`, is read as the new one. |
+| `DB_PATH` | `./config/database/dockwatch.db` | Path to the SQLite database, in the directory of `CONFIG_PATH` unless you set it. [A full Dockwatch](#replacing-the-agent-with-a-full-dockwatch) only finds it at the default. What earlier images set, `/config/dockwatch.db`, counts as not set, and so does `/config/database/dockwatch.db`. |
 | `CONFIG_PATH` | `./config` | Directory for JSON config files |
 | `LOG_PATH` | `./config/logs` | Directory for log files |
 | `DOCKER_HOST` | unset (local socket) | Docker daemon to manage, such as `tcp://socket-proxy:2375` |
