@@ -119,9 +119,11 @@ Read [the warning above](#scheduled-jobs) first: saved settings and scheduled co
 
 The database moves from `/config/dockwatch.db` to `/config/database/dockwatch.db` on the first start, into the tables a full Dockwatch can import. If 2.0 kept it elsewhere because of another `CONFIG_PATH`, it is found there too. The old file is kept as it was, for going back to 2.0. If the move cannot be completed the agent stops with the reason and changes nothing.
 
-A database at a `DB_PATH` of your own is upgraded where it is, and a copy is kept next to it as `<name>.replaced-<time>`. If only the file is mounted, not its directory, the copy is inside the container and is deleted with it, so make your own first.
+A database at a `DB_PATH` of your own is upgraded where it is, and a copy is kept next to it as `<name>.replaced-<time>`. The same goes for `/config/dockwatch.db` if that is mounted as a single file. With only the file mounted, not its directory, the copy is inside the container and is deleted with it. **Stop 2.0 and make your own copy on the host before you upgrade.**
 
-To go back to 2.0, stop the agent and start the old version. It finds its own database, without what was changed since the upgrade. With a `DB_PATH` of your own, put the copy back before you start it:
+To go back to 2.0, stop the agent and start the old version. It finds its own database, without what was changed since the upgrade.
+
+That is not so if the database was upgraded where it is: with a `DB_PATH` of your own, or if `/config/dockwatch.db` is mounted as a single file. 2.0 cannot read it then, so put the copy back before you start it. For a file that is mounted by itself this is the copy you made before the upgrade, put in place of the file on the host. Otherwise it is the one next to the database:
 
 ```bash
 cd /path/to/the/database
@@ -140,7 +142,9 @@ If you change `CONFIG_PATH`, copy the contents of the old directory to the new o
 Values that Dockwatch's own database cannot hold are changed on the way, and each change is in the agent's log as `[database]`:
 
 - A schedule for updates longer than 25 characters, or for restarts longer than 100, becomes `0 2 * * *`. The container is then only checked for updates, or no longer restarted. Set a shorter schedule.
-- Senders, servers or groups with the same name get a number, as in `name (2)`. Upper and lower case and accents make no difference, and all emoji count as the same one.
+- Senders, servers or settings with the same name get a number, as in `name (2)`. Upper and lower case and accents make no difference, and all emoji count as the same one. A setting that the agent or Dockwatch uses always keeps its name.
+- Groups may have the same name, but not the same hash. The hash is made from the first name of a group and stays when it is renamed. If two have the same one, the second gets a new hash, and a number if its name is what the hash of another was made from.
+- Two rows of container settings whose hashes count as the same are both kept, one of them with a new hash.
 - Names that are too long are cut, and numbers that are out of range become the nearest one that fits.
 
 Saving such a value through the API is now refused with code 400.

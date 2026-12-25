@@ -93,9 +93,19 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 ## /api/database/* - 29
 
 Values that a full Dockwatch could not store are refused with code 400: a `frequency` or `updatesFrequency` of more than 25
-characters, an `autoRestartFrequency` of more than 100, a name of more than 150, a number outside -32768 to 32767, and a
-sender name, server name or group that is already there. Names that differ only in case, accents or
-which emoji they have count as the same.
+characters, an `autoRestartFrequency` or container `hash` of more than 100, a name of more than 150 and a server's `apikey`
+of more than 255.
+
+Numbers must be whole and within these limits:
+
+- -32768 to 32767: `updates`, `restartUnhealthy`, `disableNotifications`, `shutdownDelay`, `shutdownDelaySeconds`, `minAge`,
+  `autoRestart` and `platformId`
+- -2147483648 to 2147483647: `lastUpdateCronTime`
+
+The name of a sender, server or setting is refused if another one has it, and so is a new container `hash`. What differs
+only in case, accents or which emoji it has counts as the same. A new group is refused if the hash of its name is already
+there, which is that of the name another group was added with. Renaming a group does not change its hash, and is not
+checked for the names of others.
 
 ### <span style="display:none;">container/add</span>
 
