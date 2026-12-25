@@ -5,7 +5,7 @@ const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
 const {
-    inOrder, stopContainer, startContainer, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+    inOrder, inOrderOf, stopContainer, startContainer, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
 } = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
@@ -144,12 +144,13 @@ const containerAction = (steps, heading) => mutate(async (params) => {
     const name = ref(params, 'name');
     const log = [];
     let output;
-    const apply = async (target) => {
+    // In one turn: an update between a stop and a start would take the container for a stopped one
+    const apply = (target) => inOrderOf(target, async () => {
         for (const [action, fn] of steps) {
-            output = await inOrder(target, () => fn(target));
+            output = await fn(target);
             log.push(logLine(action, output));
         }
-    };
+    });
 
     await apply(name);
     if (!truthy(params.dependencies)) return output;
@@ -169,7 +170,7 @@ const postContainerRestart = containerAction([['stop', stopContainer], ['start',
 
 const containerCommand = (...command) => mutate((params) => {
     const name = ref(params, 'name');
-    return inOrder(name, () => run(['container', ...command, name], { timeoutMs: ACTION_TIMEOUT_MS }));
+    return inOrderOf(name, () => run(['container', ...command, name], { timeoutMs: ACTION_TIMEOUT_MS }));
 });
 
 const postContainerKill = containerCommand('kill');

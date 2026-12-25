@@ -32,6 +32,34 @@ function inOrder(name, fn) {
     return next;
 }
 
+/** The container's own name, or `name` if there is no such container or Docker cannot say. */
+async function currentName(ref, name) {
+    try {
+        const [row] = JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }));
+        return row?.Name ? realName(row.Name.slice(1)) : name;
+    } catch {
+        return name;
+    }
+}
+
+/**
+ * inOrder() for what a caller names a container by, which can be its ID or the
+ * name an update has set it aside under. Those wait for the turn of its real name.
+ */
+async function inOrderOf(ref, fn) {
+    const name = realName(ref.replace(/^\//, ''));
+    // Only this can be an ID or the start of one
+    if (!/^[0-9a-f]{1,64}$/.test(name)) return inOrder(name, fn);
+    // Asked in the turn of what it was given. That keeps calls in order, and an update may
+    // just now have nothing under this name. It ends before the wait for another turn
+    // starts, or two that lead to each other could wait for ever.
+    const { result } = await inOrder(name, async () => {
+        const current = await currentName(ref, name);
+        return { result: current === name ? await fn() : inOrder(current, fn) };
+    });
+    return result;
+}
+
 const MAX_GRACE_SECONDS = 3600;
 
 /**
@@ -312,5 +340,5 @@ const _setRetryDelay = (ms) => { retryDelayMs = ms; };
 
 module.exports = {
     SUFFIX, findParent, isUp, _setRetryDelay, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
-    ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
+    ACTION_TIMEOUT_MS, inOrder, inOrderOf, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
 };
