@@ -53,7 +53,7 @@ You set all of this in Dockwatch, on the node's own pages.
 | `health` | every 15 minutes | Reports unhealthy containers, and restarts those set to restart when unhealthy |
 | `housekeeper` | every 10 minutes | Trims logs and usage history, removes old backups, and drops the settings of containers gone for 14 days |
 | `prune` | daily at `autoPruneHour` (12) | Removes unused images, volumes and networks, each only if it is switched on |
-| `backup` | daily at `backupTime` (03:00) | Copies the database and stored files to `/config/backups`. They contain credentials and are readable by the owner only. |
+| `backup` | daily at `backupTime` (03:00) | Copies the database and stored files to `/config/backups`, the tables also as the `.sql` files that Restore in a full Dockwatch takes. They contain credentials and are readable by the owner only. |
 
 Schedules use the time zone in `TZ`. When it is unset, that is UTC in the Docker image and the host's time zone in a manual installation. A run missed while the agent was down is not made up for.
 
@@ -115,7 +115,17 @@ The primary waits `remoteServerTimeout` seconds (20 by default) for each call, t
 
 ## Upgrading from 2.0
 
-The database needs no changes. Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set (a manual installation uses the host's time zone).
+Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set (a manual installation uses the host's time zone).
+
+The database moves from `/config/dockwatch.db` to `/config/database/dockwatch.db` on the first start, into the tables a full Dockwatch can import. The old file is kept as it was, for going back to 2.0. Version 2.1 does not read it again. If the move cannot be completed the agent stops with the reason and changes nothing; it never starts with an empty database instead. A database at a `DB_PATH` of your own is upgraded where it is, and a copy is kept next to it as `<name>.replaced-<time>`.
+
+Values that Dockwatch's own database cannot hold are changed on the way, and each change is in the agent's log as `[database]`:
+
+- A schedule for updates longer than 25 characters, or for restarts longer than 100, becomes `0 2 * * *`. The container is then only checked for updates, or no longer restarted. Set a shorter schedule.
+- Senders, servers or groups with the same name get a number, as in `name (2)`. Upper and lower case and accents make no difference.
+- Names that are too long are cut, and numbers that are out of range become the nearest one that fits.
+
+Saving such a value through the API is now refused with code 400.
 
 ## Upgrading from 1.x
 
@@ -125,6 +135,29 @@ Version 2.0 is a breaking release. Stop the 1.x container and **back up `/config
 - `dockerAPI/container/create` only previews. It no longer recreates the container.
 - Database tables follow upstream. Containers, groups and servers are kept. Notification links are not converted, so add them again in Dockwatch; the old tables remain as `legacy_*`.
 - The agent's own entry in the server list takes its API key from `DOCKWATCH_API_KEY`.
+
+## Replacing the agent with a full Dockwatch
+
+A full Dockwatch can take the agent's place on the same `/config` volume. It imports the agent's database on its first start, with the container settings and schedules, groups, notification senders, servers and settings. Scheduled commands and the other stored files are used as they are. It keeps the agent's API key.
+
+1. Finish updates first: `docker ps -a --filter name=dwa-old` must list nothing, and the log of `pulls` no unfinished update. A full Dockwatch does not know what to do with a container the agent has set aside.
+2. Upgrade the agent to 2.1 or later and let it start once. The database of an earlier version is not imported.
+3. Stop and remove the agent's container, but keep the volume. The two must not run at the same time.
+4. Back up the volume. If you move to another volume or host, copy all of `/config`. Of the database, take every file whose name starts with `dockwatch.db`: one ending in `-journal` or `-wal` holds data too.
+5. Start Dockwatch with the volume at `/config`. **It listens on port 80, not 9999**, so change the port mapping, such as `-p 9999:80`. Then a primary that has this node as a server needs no change. `PORT`, `DB_PATH` and `DOCKWATCH_API_KEY` have no effect on it. Set `TZ` as before.
+6. Set up a login. The agent has no users, so none are imported.
+
+**This goes one way, and happens once.** Dockwatch then keeps its data in `/config/database/mysql` and does not read the agent's database again. If you go back to the agent, it goes on with its own settings from before the swap, and warns of this at each start. If you then swap again, Dockwatch goes on with the data it had. To import the agent's database again, first delete `/config/database/mysql` and `/config/.created-db`, which deletes everything set in Dockwatch.
+
+For a Dockwatch that is already in use, copy a backup of the agent (a directory such as `/config/backups/20260115/030007_automatic`) to the same place in its volume, restart it, and choose Restore in its settings. **That replaces everything in it**, users and the API key included, and restores only the database. Copy `commands.json` from the backup to `/config` yourself.
+
+What is different afterwards:
+
+- Dockwatch looks at container schedules every 5 minutes. One for a minute that is not a multiple of 5 never runs.
+- It runs security scans if they are switched on, and does what else [the agent leaves out](#out-of-scope).
+- Its import drops backslashes. A password or token with `\` or `"` in it has to be entered again. Restore keeps them.
+
+If a volume was used by a full Dockwatch before the agent, the agent takes over its settings only from the old SQLite database (`/config/database/dockwatch.db`), and keeps a copy of that. It cannot read what is in `/config/database/mysql`.
 
 ## Quick Start
 
@@ -207,7 +240,7 @@ volumes:
 | --- | --- | --- |
 | `PORT` | `9999` | Port the agent listens on |
 | `DOCKWATCH_API_KEY` | `dockwatch` | API key for authentication |
-| `DB_PATH` | `./config/dockwatch.db` | Path to the SQLite database |
+| `DB_PATH` | `./config/database/dockwatch.db` | Path to the SQLite database. [A full Dockwatch](#replacing-the-agent-with-a-full-dockwatch) only finds it at the default. The default of earlier versions, `./config/dockwatch.db`, is read as the new one. |
 | `CONFIG_PATH` | `./config` | Directory for JSON config files |
 | `LOG_PATH` | `./config/logs` | Directory for log files |
 | `DOCKER_HOST` | unset (local socket) | Docker daemon to manage, such as `tcp://socket-proxy:2375` |

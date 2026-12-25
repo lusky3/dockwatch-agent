@@ -92,6 +92,10 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 
 ## /api/database/* - 29
 
+Values that a full Dockwatch could not store are refused with code 400: a `frequency` or `updatesFrequency` of more than 25
+characters, an `autoRestartFrequency` of more than 100, a name of more than 150, a number outside -32768 to 32767, and a
+sender name, server name or group that is already there. Names that differ only in case or accents count as the same.
+
 ### <span style="display:none;">container/add</span>
 
 ??? abstract "container/add"
