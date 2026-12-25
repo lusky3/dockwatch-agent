@@ -398,6 +398,107 @@ describe('a prune between the steps of a primary', () => {
     });
 });
 
+describe('someone who takes a container down while the undoing of its update is blocked', () => {
+    const BLOCKS = [
+        ['the new one cannot be removed', () => { host.fail = (args) => args[1] === 'rm' && 'Error response from daemon: device busy'; }, () => { host.fail = () => null; }],
+        ['Docker is away', () => { host.after = (args) => { if (args[1] === 'start') host.down = true; }; }, () => { host.after = () => {}; host.down = false; }],
+    ];
+    /** The new container is broken, and the old one still set aside. */
+    const blocked = async (block) => {
+        web();
+        host.crashing.add('web');
+        block();
+        expect((await update.replaceContainer('web', { log })).reason).toContain('not restored yet');
+        expect(host.containers.map((c) => c.Name)).toEqual(['/web-dwa-old', '/web']);
+    };
+    const expectBackAndDown = () => {
+        expect(host.state()).toEqual({ web: false });
+        expect(host.find('web').Id).toBe(id('a'));
+        expect(update.unfinished()).toBe(false);
+    };
+
+    describe.each(BLOCKS)('as %s', (_, block, unblock) => {
+        it.each(['stop', 'kill', 'remove'])('gets the old one back, down, after a %s', async (action) => {
+            await blocked(block);
+            await api(action);
+            await recover();
+            unblock();
+            await recover();
+            expectBackAndDown();
+        });
+    });
+
+    it('is understood by the ID of the new one', async () => {
+        await blocked(BLOCKS[0][1]);
+        await api('stop', { name: host.find('web').Id });
+        BLOCKS[0][2]();
+        await recover();
+        expectBackAndDown();
+    });
+
+    it.each(['stop', 'kill', 'remove'])('has the %s carried out although the journal cannot be written', async (action) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await blocked(BLOCKS[0][1]);
+        fs.mkdirSync(`${JOURNAL}.tmp`);
+        t.calls.length = 0;
+        try {
+            expect((await t.post(`/api/docker/container/${action}`, { name: 'web' })).status).toBe(200);
+        } finally {
+            fs.rmdirSync(`${JOURNAL}.tmp`);
+        }
+        expect(host.changes()).toHaveLength(1);
+        expect(console.warn).toHaveBeenCalled();
+        BLOCKS[0][2]();
+        await recover();
+        expectBackAndDown();
+    });
+
+    it.each(['stop', 'down', '-p shop kill', 'up -d --remove-orphans'])('can use Compose for that: %s', async (command) => {
+        await blocked(BLOCKS[0][1]);
+        await t.get(`/api/docker/compose/command?name=web&params=${encodeURIComponent(command)}`);
+        BLOCKS[0][2]();
+        await recover();
+        expectBackAndDown();
+    });
+
+    it('does not do so with a Compose command that only looks', async () => {
+        await blocked(BLOCKS[0][1]);
+        await t.get('/api/docker/compose/command?name=web&params=ps');
+        BLOCKS[0][2]();
+        await recover();
+        expect(host.state()).toEqual({ web: true });
+        expect(host.find('web').Id).toBe(id('a'));
+    });
+
+    it('is kept on record when an update that runs writes its own entries', async () => {
+        await blocked(BLOCKS[0][1]);
+        const { fail } = host;
+        // Compose does not wait for the turn: it comes as the undoing is about to fail and write
+        let asked;
+        host.fail = (args) => {
+            if (args[1] === 'rm') asked ??= t.get('/api/docker/compose/command?name=web&params=stop');
+            return fail(args);
+        };
+        await recover();
+        await asked;
+        await recover();
+        expect(JSON.parse(fs.readFileSync(JOURNAL, 'utf8')).web.containers[0].leaveDown).toBe(true);
+        BLOCKS[0][2]();
+        await recover();
+        expectBackAndDown();
+    });
+
+    it('is not remembered for a later update', async () => {
+        await blocked(BLOCKS[0][1]);
+        await api('stop');
+        BLOCKS[0][2]();
+        await recover();
+        await api('start');
+        expect((await update.replaceContainer('web', { log })).status).toBe('failed');
+        expect(host.state()).toEqual({ web: true });
+    });
+});
+
 it('undoes an update whatever the pulls task is set to', async () => {
     t.getDb().prepare("INSERT INTO settings (name, value) VALUES ('taskPullsDisabled', '1') ON CONFLICT (name) DO UPDATE SET value = '1'").run();
     web({ running: false });

@@ -119,11 +119,15 @@ async function create(inspectData, dependencies) {
 // --- Journal: {parent: {committed, containers: [{name, id, wasRunning, settled}]}}, the parent first ---
 // `stopSent`: when a stop was sent that Docker has not answered, to the container that
 // had run since `startedAt`. `waiting`: it was put back, and that stop can still come.
+// `leaveDown`: someone has taken it down since, so it is put back, but not started.
 // `settled`: it is as it was before the update, but another of the group is not
 // yet. If it is stopped from then on, someone wanted that.
 
 const isEntry = (entry) => typeof entry?.name === 'string' && typeof entry.id === 'string';
 const isGroup = (group) => Array.isArray(group?.containers) && group.containers.length > 0 && group.containers.every(isEntry);
+
+/** The IDs of those with `leaveDown`, for when the journal cannot be written and for an update that runs. */
+const takenDown = new Set();
 
 function readJournal() {
     let stored = null;
@@ -138,9 +142,13 @@ function readJournal() {
 /** Records a group, or drops it when it is null. The file is never half written. */
 function writeJournal(name, group) {
     const journal = readJournal();
+    const dropped = journal[name]?.containers ?? [];
+    // An update that runs has read its entries before someone took one down
+    for (const entry of group?.containers ?? []) if (takenDown.has(entry.id)) entry.leaveDown = true;
     if (group) journal[name] = group;
     else delete journal[name];
     writeRecord(JOURNAL, Object.keys(journal).length ? journal : null);
+    if (!group) for (const { id } of dropped) takenDown.delete(id);
 }
 
 /** Whether an update still has to be finished or undone by recover(). */
@@ -378,7 +386,12 @@ async function restore(entry, log, save) {
         log(`putting the old ${name} back`);
         await rename(aside(name), name);
     }
-    if (!wasRunning) return null;
+    const isLeftDown = () => {
+        if (!entry.leaveDown && !takenDown.has(id)) return false;
+        log(`${name} is not started: it was taken down through the agent meanwhile`);
+        return true;
+    };
+    if (!wasRunning || isLeftDown()) return null;
     const late = lateStop(entry, old);
     if (late === 'over') return `${name} was put back, and is now left as it is`;
     if (old.State.Running) {
@@ -387,6 +400,8 @@ async function restore(entry, log, save) {
         entry.settled = false;
         log(`stopping ${name}, to rejoin the network`);
         await stopEntry(entry, old, save);
+        // A Compose command does not wait for this
+        if (isLeftDown()) return null;
     }
     await startAgain(name, log);
     return null;
@@ -633,17 +648,23 @@ async function setAsideNames() {
 }
 
 /**
- * Has recover() leave a container as it is that someone stops: what it does not know, it would
- * start again. Call it in the turn of the container.
+ * Has an update that is not finished put containers back without starting them, as someone
+ * takes them down. That says nothing of whether the update was complete. Never throws.
+ * @param {(entry: {name: string, id: string}) => boolean} isMeant
  */
-function leaveStopped(ref) {
-    const name = ref.replace(/^\//, '');
-    const journal = readJournal();
-    for (const [parent, group] of Object.entries(journal)) {
-        const entries = group.containers.filter((entry) => entry.wasRunning && (entry.name === name || (/^[0-9a-f]+$/.test(name) && entry.id.startsWith(name))));
+function leaveDown(isMeant) {
+    for (const [parent, group] of Object.entries(readJournal())) {
+        const entries = group.containers.filter(isMeant);
         if (!entries.length) continue;
-        for (const entry of entries) entry.wasRunning = false;
-        writeJournal(parent, group);
+        for (const entry of entries) {
+            takenDown.add(entry.id);
+            entry.leaveDown = true;
+        }
+        try {
+            writeJournal(parent, group);
+        } catch (error) {
+            console.warn(`WARNING: ${JOURNAL} cannot be written: ${error.message}. After a restart of the agent, ${entries.map(({ name }) => name).join(', ')} could be started again.`);
+        }
     }
 }
 
@@ -682,4 +703,4 @@ const _setDelay = (upMs, createMs) => {
     _setCreateTimeout(createMs);
 };
 
-module.exports = { SUFFIX, leaveStopped, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };
+module.exports = { SUFFIX, leaveDown, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };

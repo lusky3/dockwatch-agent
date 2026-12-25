@@ -151,6 +151,8 @@ export function fakeHost(t) {
             }
             return { stdout: host.containers.map((c) => `${format.replace('{{.ID}}', c.Id).replace('{{.Names}}', nameOf(c))}\n`).join('') };
         }
+        // What it does is left to the test
+        if (args[0] === 'compose') return {};
         // Nothing is measured here
         if (args[0] === 'stats' || args[0] === 'images') return {};
         if (args[0] === 'inspect') return container(['container', ...args]);

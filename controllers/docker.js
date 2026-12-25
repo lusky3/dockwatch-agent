@@ -5,7 +5,7 @@ const { report } = require('../utils/attention');
 const pending = require('../utils/pending');
 const { clearCache } = require('../utils/processList');
 const { whileUpdating } = require('../utils/pruneLock');
-const { leaveStopped } = require('../jobs/update');
+const { leaveDown } = require('../jobs/update');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
 const {
@@ -148,9 +148,9 @@ function dependenciesOf(name) {
 function toStayDown(ref, fn) {
     // Also at once, as the turn can take minutes to come
     pending.drop(ref);
-    return inOrderOf(ref, () => {
+    return inOrderOf(ref, (name) => {
         pending.drop(ref);
-        leaveStopped(ref);
+        leaveDown((entry) => entry.name === name || entry.id === ref);
         return fn();
     });
 }
@@ -344,11 +344,17 @@ const getContainerShell = handle(async (params) => {
     return JSON.stringify(output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim());
 });
 
+// Compose commands that stop containers, or can
+const TAKES_DOWN = ['stop', 'down', 'kill', 'rm', 'up', 'create', 'run', 'scale', 'watch'];
+
 const getComposeCommand = mutate((params) => {
     const name = ref(params, 'name');
     const command = split(need(params, 'params'));
-    // It can stop any container
-    pending.dropAll();
+    // Which containers it is for cannot be told
+    if ([...command, name].some((word) => TAKES_DOWN.includes(word))) {
+        pending.dropAll();
+        leaveDown(() => true);
+    }
     return run(['compose', ...command, name], { timeoutMs: LONG_TIMEOUT_MS });
 });
 
