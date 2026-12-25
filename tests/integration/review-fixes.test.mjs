@@ -17,6 +17,7 @@ function manualDocker() {
     const started = [];
     const waiting = new Map();
     cli._setExec((file, args, opts, cb) => {
+        if (args[1] === 'inspect') return setImmediate(cb, null, '', '');
         const command = args.join(' ');
         started.push(command);
         waiting.set(command, () => cb(null, 'ok\n', ''));
@@ -92,8 +93,8 @@ describe('input handling', () => {
         const hash = require('node:crypto').createHash('md5').update('web').digest('hex');
         t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(hash, seconds);
         await t.post('/api/docker/container/stop', { name: 'web' });
-        expect(t.args()).toEqual([['container', 'stop', '-t', expected, 'web']]);
-        expect(t.calls[0].opts.timeout).toBeLessThanOrEqual(3630 * 1000);
+        expect(t.actions()).toEqual([['container', 'stop', '-t', expected, 'web']]);
+        expect(t.calls.at(-1).opts.timeout).toBeLessThanOrEqual(3630 * 1000);
     });
 
     it('400 for an option-like name in create/compose', async () => {

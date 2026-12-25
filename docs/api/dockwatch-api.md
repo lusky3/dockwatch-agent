@@ -74,7 +74,7 @@ A Docker command that fails is still `200`, with Docker's error text as the resu
 | `docker/container/inspect` | JSON string: array of `docker inspect` objects |
 | `docker/container/logs` | string, newlines as `<br>` |
 | `docker/container/{start,stop,restart}` | CLI output; with `dependencies`, a list of log lines |
-| `docker/container/create` | `{Id, Warnings}`, or `{message}` when Docker refuses |
+| `docker/container/create` | `{Id, Warnings}`, or `{message}` when Docker refuses or does not answer within 5 minutes |
 | `docker/create/run` | string: a `docker run` command |
 | `docker/container/shell` | JSON-encoded string of the output |
 | `docker/images/sizes` | JSON string: `[{ID, Size}]` |

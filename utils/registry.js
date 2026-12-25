@@ -1,4 +1,5 @@
 const childProcess = require('node:child_process');
+const { boundedExec } = require('./boundedExec');
 const { assertRef } = require('./dockerCli');
 
 const TIMEOUT_MS = 60_000;
@@ -28,7 +29,7 @@ function failureReason(error, stderr) {
 /** `regctl <args>`, without a shell. Logins come from DOCKER_CONFIG. */
 function exec(args) {
     return new Promise((resolve) => {
-        _exec('regctl', args, { timeout: TIMEOUT_MS, encoding: 'utf8' }, (error, stdout, stderr) => {
+        boundedExec(_exec, 'regctl', args, { timeout: TIMEOUT_MS, encoding: 'utf8' }, (error, stdout, stderr) => {
             resolve({ error, stdout: String(stdout).trim(), stderr: String(stderr) });
         });
     });

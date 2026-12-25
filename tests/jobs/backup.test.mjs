@@ -149,3 +149,13 @@ it('builds under a name that the retention and the daily check ignore', async ()
     expect(during).not.toMatch(/^\d{6}_/);
     expect(all()).not.toContain(path.join('20260115', during));
 });
+
+it('gives up on a database that stays locked, and leaves nothing behind', async () => {
+    let time = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => time += 60_000);
+    vi.spyOn(t.getDb(), 'backup').mockImplementation(async (_, { progress }) => {
+        for (let i = 0; i < 100; i += 1) progress({ totalPages: 5, remainingPages: 5 });
+    });
+    expect(payload(await backup())).toMatchObject({ status: 'failed' });
+    expect(fs.readdirSync(day)).toEqual([]);
+});

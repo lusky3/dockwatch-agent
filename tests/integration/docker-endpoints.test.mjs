@@ -164,7 +164,7 @@ describe('container actions', () => {
         t.docker(ok('web\n'));
         const res = await t.post(`/api/docker/container/${action}`, { name: 'web' });
         expect(result(res)).toBe('web\n');
-        expect(t.args()).toEqual([args]);
+        expect(t.actions()).toEqual([args]);
     });
 
     it('pull accepts an image reference and waits up to 15 minutes', async () => {
@@ -184,14 +184,14 @@ describe('container actions', () => {
     it.each([[30, '30'], [2, '120']])('stop waits when shutdownDelay is on (%i s)', async (seconds, expected) => {
         t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(md5('web'), seconds);
         await t.post('/api/docker/container/stop', { name: 'web' });
-        expect(t.args()).toEqual([['container', 'stop', '-t', expected, 'web']]);
-        expect(t.calls[0].opts.timeout).toBeGreaterThanOrEqual(150 * 1000);
+        expect(t.actions()).toEqual([['container', 'stop', '-t', expected, 'web']]);
+        expect(t.calls.at(-1).opts.timeout).toBeGreaterThanOrEqual(150 * 1000);
     });
 
     it('restart stops, starts and returns the start output', async () => {
         t.docker((args) => ({ stdout: `${args[1]}ed\n` }));
         expect(result(await t.post('/api/docker/container/restart', { name: 'web' }))).toBe('started\n');
-        expect(t.args()).toEqual([['container', 'stop', 'web'], ['container', 'start', 'web']]);
+        expect(t.actions()).toEqual([['container', 'stop', 'web'], ['container', 'start', 'web']]);
     });
 
     it.each([

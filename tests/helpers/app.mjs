@@ -42,6 +42,8 @@ export function loadApp() {
         calls,
         /** Argument arrays of every docker call so far. */
         args: () => calls.map((c) => c.args),
+        /** The same without the looks at a container before its stop. */
+        actions: () => calls.map((c) => c.args).filter((args) => args[0] !== 'container' || args[1] !== 'inspect'),
         /** fn(args) returns {stdout, stderr, code} */
         docker: (fn) => { responder = fn; },
         reset: () => { calls.length = 0; responder = () => ({}); },

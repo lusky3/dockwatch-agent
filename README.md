@@ -113,6 +113,8 @@ A Compose command that can remove volumes is refused: one with `-v`, `--volumes`
 
 The primary waits `remoteServerTimeout` seconds (20 by default) for each call, then reports a failure. Raise it on the primary if pulls or stops on an agent host take longer. The agent still finishes what it started, and holds a create until the pull of its image is done.
 
+The agent itself waits for Docker for a limited time, so that a daemon that hangs cannot block a container's queue or a job: 15 minutes for a pull, a prune and a compose command, 5 minutes for a create, and 2.5 minutes for other actions, or longer if the container has a longer stop timeout or shutdown delay (up to an hour). If Docker still makes a container after its create was reported as failed, that is left in place, not started. The next create of that name replaces it, unless it has been started or the agent was restarted since.
+
 ## Upgrading from 2.0
 
 Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set (a manual installation uses the host's time zone).

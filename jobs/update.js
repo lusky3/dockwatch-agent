@@ -11,7 +11,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp,
+    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
 } = require('../utils/containerActions');
 const { unknownVolume } = require('../utils/createPayload');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
@@ -29,7 +29,6 @@ const JOURNAL = path.join(CONFIG_DIR, 'update-journal.json');
 
 // How long a container must stay up to count as started
 let upDelayMs = 5_000;
-let createTimeoutMs = ACTION_TIMEOUT_MS;
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const aside = (name) => `${name}${SUFFIX}`;
@@ -86,19 +85,14 @@ async function staysUp(id) {
     return isUp(await findById(id));
 }
 
-/** createFromInspect(), given up on if Docker does not answer: it has no timeout of its own. */
+/**
+ * The new container's ID. One that Docker makes only after this has given up is removed when the
+ * old one is put back, or refused then, as the name is taken again.
+ */
 async function create(inspectData, dependencies) {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Docker did not answer the create request')), createTimeoutMs);
-    });
-    try {
-        const { Id } = await Promise.race([createFromInspect(inspectData, dependencies), timeout]);
-        if (!Id) throw new Error('Docker gave no ID for the new container');
-        return Id;
-    } finally {
-        clearTimeout(timer);
-    }
+    const { Id } = await createFromInspect(inspectData, dependencies);
+    if (!Id) throw new Error('Docker gave no ID for the new container');
+    return Id;
 }
 
 // --- Journal: {parent: {committed, containers: [{name, id, wasRunning, settled}]}}, the parent first ---
@@ -631,9 +625,9 @@ async function recover(log = console.log) {
 }
 
 // For testing
-const _setDelay = (upMs, createMs = ACTION_TIMEOUT_MS) => {
+const _setDelay = (upMs, createMs) => {
     upDelayMs = upMs;
-    createTimeoutMs = createMs;
+    _setCreateTimeout(createMs);
 };
 
 module.exports = { SUFFIX, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };

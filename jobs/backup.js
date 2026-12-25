@@ -12,6 +12,7 @@ const { dumpTables } = require('../utils/upstreamDump');
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
+const COPY_TIMEOUT_MS = 10 * 60_000;
 
 const pad = (value) => String(value).padStart(2, '0');
 const stamp = (parts) => parts.map(pad).join('');
@@ -47,7 +48,10 @@ function writeSql(copy, dir, log) {
 /** Writes the backup into `dir` and returns its size in bytes. */
 async function copyInto(dir, log) {
     const copy = path.join(dir, 'dockwatch.db');
-    await getDb().backup(copy);
+    const deadline = Date.now() + COPY_TIMEOUT_MS;
+    // Called after every 100 pages. While another process has the database locked, SQLite tries again for ever.
+    const progress = () => { if (Date.now() > deadline) throw new Error('the copy of the database took too long'); };
+    await getDb().backup(copy, { progress });
     writeSql(copy, dir, log);
     for (const name of FILES.map(fileName)) {
         const source = path.join(CONFIG_DIR, name);

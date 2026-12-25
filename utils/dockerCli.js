@@ -1,4 +1,5 @@
 const childProcess = require('node:child_process');
+const { boundedExec } = require('./boundedExec');
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_BUFFER = 64 * 1024 * 1024;
@@ -7,11 +8,12 @@ let _exec = childProcess.execFile;
 
 /**
  * Run `docker <args>` without a shell. Resolves on any exit status; rejects only
- * when the binary itself cannot be run. `env` is added to the process's own.
+ * when the binary itself cannot be run. Ends soon after `timeoutMs`, whatever
+ * becomes of the command. `env` is added to the process's own.
  */
 function exec(args, { input, env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     return new Promise((resolve, reject) => {
-        const child = _exec('docker', args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8', ...(env && { env: { ...process.env, ...env } }) },
+        const child = boundedExec(_exec, 'docker', args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8', ...(env && { env: { ...process.env, ...env } }) },
             (error, stdout, stderr) => {
                 if (error && (error.code === 'ENOENT' || error.code === 'EACCES')) return reject(error);
                 let failure = '';

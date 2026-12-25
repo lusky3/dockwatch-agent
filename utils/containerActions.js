@@ -11,6 +11,10 @@ const buildCreatePayload = require('./createPayload');
 const { truthy } = require('../middleware/params');
 
 const ACTION_TIMEOUT_MS = 150_000;
+// Docker can copy an image's files into a new volume first, or the whole image
+// with some storage drivers
+const CREATE_TIMEOUT_MS = 5 * 60_000;
+let createTimeoutMs = CREATE_TIMEOUT_MS;
 
 // An update sets the old container aside under this name until it succeeds. It
 // shares volumes with its replacement, so it is no dependent to restart.
@@ -23,7 +27,10 @@ const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 // A primary stops waiting after its remoteServerTimeout and sends the next step
 // of an update anyway, so the agent keeps the steps in order.
 const queues = new Map();
-/** Runs fn after the steps already queued for `name`. Calling it again for that name from fn deadlocks. */
+/**
+ * Runs fn after the steps already queued for `name`. Calling it again for that name from fn deadlocks.
+ * Nothing fn waits for may be without a time limit, or the name is blocked until the agent restarts.
+ */
 function inOrder(name, fn) {
     const next = (queues.get(name) || Promise.resolve()).catch(() => {}).then(() => fn());
     queues.set(name, next);
@@ -88,8 +95,74 @@ function stopCommand(name, inspect) {
 const startCommand = (name) => ({ args: ['container', 'start', name], timeoutMs: ACTION_TIMEOUT_MS });
 
 const output = ({ args, timeoutMs }) => run(args, { timeoutMs });
-const stopContainer = (name) => output(stopCommand(name));
+/** Stops what a caller names, waiting out its own grace period: a start sent before that would be undone by the stop. */
+const stopContainer = async (ref) => output(stopCommand(ref, await inspectRef(ref)));
 const startContainer = (name) => output(startCommand(name));
+
+// --- Create ---
+
+/**
+ * Creates that were given up on, by container name: {since, open, ids}. Docker may still
+ * carry them out. `open` of them have had no answer yet, the oldest from `since`, and
+ * `ids` are the containers it made of others.
+ */
+const givenUp = new Map();
+
+/** Keeps track of a create that was sent at `since` and is no longer waited for. */
+function giveUp(name, since, request) {
+    const entry = givenUp.get(name) ?? { since, open: 0, ids: [] };
+    if (!entry.open) entry.since = since;
+    entry.open += 1;
+    givenUp.set(name, entry);
+    request.then(({ id }) => {
+        entry.open -= 1;
+        entry.ids.push(id);
+        clearCache();
+    }, (error) => {
+        // Without a status the connection broke, which says nothing of the container
+        if (error.statusCode) entry.open -= 1;
+    });
+}
+
+/**
+ * Removes the container that a create given up on has made after all, so that the name is
+ * free for a new one. Only if it has never been started. Until then it is kept: the caller
+ * has removed the original, so it can be all there is. Call it from inOrder().
+ */
+async function removeLateCreate(name) {
+    const entry = givenUp.get(name);
+    if (!entry) return;
+    const row = await look(name);
+    if (row?.State?.Status !== 'created') return;
+    if (!entry.ids.includes(row.Id) && !(entry.open && Date.parse(row.Created) >= entry.since)) return;
+    // If it stays, Docker refuses the new one and says why
+    await run(['container', 'rm', row.Id], { timeoutMs: ACTION_TIMEOUT_MS });
+}
+
+/**
+ * Sends a create request. Rejects if Docker does not answer it in time: dockerode has no limit
+ * of its own. The container can then still appear later, see removeLateCreate(). Not queued.
+ * @returns {Promise<string>} its ID
+ */
+async function createContainer(name, payload) {
+    const since = Date.now();
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, createTimeoutMs, null); });
+    try {
+        // _query and _body keep the payload, environment values included, out of the URL
+        const request = getDocker().createContainer({ _query: { name }, _body: payload });
+        const created = await Promise.race([request, timeout]);
+        if (!created) {
+            giveUp(name, since, request);
+            throw new Error('Docker did not answer the create request');
+        }
+        givenUp.delete(name);
+        return created.id;
+    } finally {
+        clearTimeout(timer);
+        clearCache();
+    }
+}
 
 /**
  * Creates a container from inspect data without starting it. Not queued.
@@ -97,13 +170,7 @@ const startContainer = (name) => output(startCommand(name));
  */
 async function createFromInspect(inspect, dependencyFile) {
     const { container, payload, debug } = buildCreatePayload(inspect, dependencyFile);
-    const name = assertRef(container);
-    try {
-        const created = await getDocker().createContainer({ _query: { name }, _body: payload });
-        return { Id: created.id, debug };
-    } finally {
-        clearCache();
-    }
+    return { Id: await createContainer(assertRef(container), payload), debug };
 }
 
 /** The parents in the dependency file. Others write it too, so any shape is possible. */
@@ -200,19 +267,26 @@ const pause = () => new Promise((resolve) => { setTimeout(resolve, retryDelayMs)
 /** Running, and not between two starts of a crash loop. Docker lets nothing join its network then. */
 const isUp = (inspect) => Boolean(inspect?.State?.Running) && !inspect.State.Restarting;
 
-/** Inspect data, or null if there is none to be had. */
-async function look(name) {
+/** Inspect data of a container by name or ID, or null if there is none to be had. */
+async function inspectRef(ref) {
     try {
-        const [row] = JSON.parse(await runJson(['container', 'inspect', name], { strict: true }));
-        return row?.Name === `/${name}` ? row : null;
+        return JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }))[0] ?? null;
     } catch {
         return null;
     }
 }
 
-/** Restarts one container; returns why it failed, or null. A failed start is tried again. */
-async function restart(name) {
-    const inspect = await look(name);
+/** The same by name only: Docker also takes one nobody has as the start of an ID. */
+async function look(name) {
+    const row = await inspectRef(name);
+    return row?.Name === `/${name}` ? row : null;
+}
+
+/**
+ * Restarts one container; returns why it failed, or null. A failed start is tried again.
+ * @param {object|null} inspect  its inspect data, if there is any to be had
+ */
+async function restart(name, inspect) {
     let error = await failureOf((target) => restartCommand(target, inspect), name);
     // Still running: it was not stopped, so there is nothing to start
     if (!error || (await look(name))?.State?.Running) return error;
@@ -261,11 +335,12 @@ function attachedTo(dependencies, name) {
 
 async function restartAll(name, wasRunning, recheck) {
     const attempt = (target, check) => inOrder(target, async () => {
+        const now = await look(target);
+        // Last, so that nothing slow comes between it and the restart
         let reason = await check?.();
-        const now = wasRunning.has(target) && await look(target);
-        if (!reason && now && !now.State?.Running) reason = `${target} was stopped meanwhile`;
+        if (!reason && wasRunning.has(target) && now && !now.State?.Running) reason = `${target} was stopped meanwhile`;
         if (reason) return { name: target, ok: false, error: reason, skipped: true };
-        const error = await restart(target);
+        const error = await restart(target, now);
         return { name: target, ok: !error, error };
     });
     const dependencies = await refreshDependencies();
@@ -337,8 +412,9 @@ function orphanVolumes({ unnamedOnly = false } = {}) {
 
 // For testing
 const _setRetryDelay = (ms) => { retryDelayMs = ms; };
+const _setCreateTimeout = (ms = CREATE_TIMEOUT_MS) => { createTimeoutMs = ms; };
 
 module.exports = {
-    SUFFIX, findParent, isUp, _setRetryDelay, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
-    ACTION_TIMEOUT_MS, inOrder, inOrderOf, stopCommand, startCommand, stopContainer, startContainer, createFromInspect, refreshDependencies, restartWithDependencies,
+    SUFFIX, findParent, isUp, _setRetryDelay, _setCreateTimeout, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+    ACTION_TIMEOUT_MS, inOrder, inOrderOf, stopCommand, startCommand, stopContainer, startContainer, createContainer, removeLateCreate, createFromInspect, refreshDependencies, restartWithDependencies,
 };

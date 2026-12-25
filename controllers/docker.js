@@ -5,7 +5,7 @@ const { clearCache } = require('../utils/processList');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
 const {
-    inOrder, inOrderOf, stopContainer, startContainer, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+    inOrder, inOrderOf, stopContainer, startContainer, createContainer, removeLateCreate, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
 } = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
@@ -215,13 +215,13 @@ const postContainerCreate = mutate(async (params) => {
         const built = buildCreatePayload(inspect, readJsonFile('dependency'));
         debug = built.debug;
         const name = assertRef(built.container);
-        // _query and _body keep the payload, environment values included, out of the URL
         // Queued behind the stop and remove of this name, and ahead of its start
-        const created = await inOrder(name, async () => {
+        const Id = await inOrder(name, async () => {
             await pulls.get(built.payload.Image)?.catch(() => {});
-            return getDocker().createContainer({ _query: { name }, _body: built.payload });
+            await removeLateCreate(name);
+            return createContainer(name, built.payload);
         });
-        return { Id: created.id, Warnings: [], debug };
+        return { Id, Warnings: [], debug };
     } catch (error) {
         return { message: error.json?.message || error.message, debug };
     }
