@@ -54,3 +54,14 @@ it('holds nothing upstream refuses, even if the database does', () => {
     expect(sql).toContain("('5','long','2','0 2 * * *',");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('container long'));
 });
+
+it('has no two rows that upstream takes for the same, as Restore stops at those', () => {
+    const a = 'a'.repeat(100);
+    run('INSERT INTO container_settings (id, hash) VALUES (6, ?), (7, ?)', `${a}x`, `${a}y`);
+    run("INSERT INTO settings (name, value) VALUES ('Mine', 'first'), ('mine', 'second')");
+    const { container_settings: containers, settings } = dumpTables(t.getDb(), vi.fn());
+    expect(containers).toContain(`('6','${a}',`);
+    expect(containers).toMatch(/\('7','[0-9a-f]{32}',/);
+    expect(settings).toContain("'Mine','first'");
+    expect(settings).toContain("'mine (2)','second'");
+});

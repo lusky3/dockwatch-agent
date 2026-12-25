@@ -63,6 +63,9 @@ function addContainer(params) {
         ...Object.fromEntries(containerFields(params)),
         hash: check('container_settings', 'hash', need(params, 'hash')),
     };
+    if (!containerByHash(fields.hash) && all('SELECT hash FROM container_settings').some(({ hash }) => sameName(hash, fields.hash))) {
+        throw invalid(`The hash '${fields.hash}' is already in use`);
+    }
     const columns = Object.keys(fields);
     exec(`INSERT OR IGNORE INTO container_settings (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, ...Object.values(fields));
 }
@@ -261,9 +264,12 @@ function reportUnsupported(entries) {
 function saveSettings(entries) {
     const upsert = getDb().prepare('INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value');
     getDb().transaction(() => {
+        const names = new Set(all('SELECT name FROM settings').map(({ name }) => name));
         for (const [key, value] of entries) {
             // Which one the database is on is not for a primary to say
-            if (key !== 'migration') upsert.run(key, checkSetting(key, settingValue(value)));
+            if (key === 'migration') continue;
+            upsert.run(key, checkSetting(key, settingValue(value), names));
+            names.add(key);
         }
     })();
     reportUnsupported(entries);

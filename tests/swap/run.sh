@@ -148,10 +148,18 @@ configure() {
     agent file/commands '{"contents":"{\"aaaa\":{\"command\":\"docker/container/restart\",\"container\":\"target\",\"parameters\":\"\",\"servers\":\"1\",\"cron\":\"* * * * *\"},\"bbbb\":{\"command\":\"docker/processList\",\"container\":\"\",\"parameters\":\"--all\",\"servers\":2,\"cron\":\"7 5 * * *\"}}"}' >/dev/null
 
     if [[ -n "${FROM_IMAGE:-}" ]]; then
+        # Alike to upstream's database, two by two. An older agent takes them all.
+        local long
+        long=$(printf 'a%.0s' {1..150})
+        for name in "${long}x" "${long}y" abc ABC; do agent "database/container/hash?hash=$name" >/dev/null; done
+        agent database/settings "{\"newSettings\":{\"${long}x\":\"one\",\"${long}y\":\"two\",\"swapName\":\"three\",\"SwapName\":\"four\",\"UPDATES\":\"1\"}}" >/dev/null
         # Nothing is written back from the -wal file this way
         d kill agent >/dev/null
         d rm agent >/dev/null
         start_agent "$IMAGE"
+        is 'no container row is lost' "$(agent database/containers | grep -o '"hash":' | wc -l)" 7
+        has 'nor a setting' "$(agent database/settings)" '"SwapName (2)":"four"'
+        has 'nor is one in use replaced' "$(agent database/settings)" '"updates":"3"'
     fi
     for endpoint in "${ENDPOINTS[@]}"; do
         agent "database/$endpoint" | docker exec -i "$DIND" sh -c "cat >$W/${endpoint//\//-}.json"

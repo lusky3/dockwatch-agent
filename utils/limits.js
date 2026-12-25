@@ -1,6 +1,7 @@
 // What the columns of upstream's MySQL tables accept. Its importer drops a row
 // that breaks one of these, so nothing here may be stored that does.
 const crypto = require('node:crypto');
+const { SETTINGS } = require('./migrations/002_upstream_schema');
 
 const DEFAULT_CRON = '0 2 * * *';
 const CHECK_ONLY = 2;
@@ -24,6 +25,8 @@ const COLUMNS = {
 /** Columns that hold a cron expression, by table. A shortened one would mean something else. */
 const CRONS = ['frequency', 'autoRestartFrequency'];
 const CRON_SETTINGS = ['updatesFrequency'];
+/** Names of settings that something acts on. No other one may take their place. */
+const KNOWN_SETTINGS = Object.keys(SETTINGS);
 
 const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 const lengthOf = (text) => [...String(text)].length;
@@ -72,8 +75,12 @@ function check(table, column, value) {
     return number;
 }
 
-function checkSetting(name, value) {
+/** @param {Set<string>} names  of the settings there are */
+function checkSetting(name, value, names) {
     check('settings', 'name', name);
+    if (!names.has(name) && !KNOWN_SETTINGS.includes(name) && [...KNOWN_SETTINGS, ...names].some((other) => sameName(other, name))) {
+        throw invalid(`The name '${name}' is already in use`);
+    }
     if (!CRON_SETTINGS.includes(name)) return value;
     const { length } = COLUMNS.container_settings.frequency;
     if (lengthOf(tidy(value)) > length) throw invalid(`${name} is longer than ${length} characters`);
@@ -112,37 +119,65 @@ function freeName(base, length, taken) {
     }
 }
 
-function fixNames(table, rows, warn) {
-    const { length } = COLUMNS[table].name;
-    return rows.map((row, i) => {
-        const taken = (name) => rows.some((other) => other !== row && sameName(other.name, name));
-        // The first one keeps the name
-        if (!rows.slice(0, i).some((other) => sameName(other.name, row.name))) return row;
-        const old = row.name;
-        row.name = freeName(old, length, taken);
-        warn(`${table}: there is more than one '${old}', number ${row.id} is now '${row.name}'`);
-        return row;
-    });
+/**
+ * Calls `rename(row, old, taken)` for each row whose `column` upstream takes for that of another. One of them
+ * keeps its value: a `preferred` one, or else the first that did not have to be cut.
+ * @param {object[]} originals  the rows as they are stored
+ * @param {string[]} [reserved]  values that only a preferred row may have
+ */
+function fixUnique(rows, originals, column, rename, { preferred = () => false, reserved = [] } = {}) {
+    const values = rows.map((row) => fold(row[column]));
+    const reservedValues = reserved.map(fold);
+    const isIn = (list, value) => list.some((other) => equal(other, value));
+    const taken = (value) => isIn([...values, ...reservedValues], fold(value));
+    const rank = (i) => {
+        if (preferred(rows[i][column])) return 0;
+        return String(rows[i][column]) === String(originals[i][column]) ? 1 : 2;
+    };
+    const ranks = rows.map((_, i) => rank(i));
+    const kept = [...reservedValues];
+    for (const i of rows.map((_, n) => n).sort((x, y) => ranks[x] - ranks[y] || x - y)) {
+        if (ranks[i] && isIn(kept, values[i])) {
+            rename(rows[i], originals[i], taken);
+            values[i] = fold(rows[i][column]);
+        }
+        kept.push(values[i]);
+    }
+    return rows;
 }
 
-function fixGroups(rows, warn) {
-    const taken = (hash) => rows.some((other) => sameName(other.hash, hash));
-    return rows.map((row, i) => {
-        if (!rows.slice(0, i).some((other) => sameName(other.hash, row.hash))) return row;
-        const old = row.name;
-        if (taken(md5(old))) row.name = freeName(old, COLUMNS.container_groups.name.length, (name) => taken(md5(name)));
-        row.hash = md5(row.name);
-        warn(`container_groups: there is more than one group with the hash of '${old}', number ${row.id} is now '${row.name}'`);
-        return row;
-    });
-}
+const fixNames = (table, rows, originals, warn, options) => fixUnique(rows, originals, 'name', (row, _, taken) => {
+    const old = row.name;
+    row.name = freeName(old, COLUMNS[table].name.length, taken);
+    warn(`${table}: there is more than one '${old}', ${row.id ? `number ${row.id}` : 'one'} is now '${row.name}'`);
+}, options);
+
+const fixGroups = (rows, originals, warn) => fixUnique(rows, originals, 'hash', (row, _, taken) => {
+    const old = row.name;
+    if (taken(md5(old))) row.name = freeName(old, COLUMNS.container_groups.name.length, (name) => taken(md5(name)));
+    row.hash = md5(row.name);
+    warn(`container_groups: there is more than one group with the hash of '${old}', number ${row.id} is now '${row.name}'`);
+});
+
+// A container is found by the md5 of its name, so a row with any other hash is one nothing uses. It is kept all the same.
+const isContainerHash = (hash) => /^[0-9a-f]{32}$/.test(hash);
+const fixHashes = (rows, originals, warn) => fixUnique(rows, originals, 'hash', (row, original, taken) => {
+    const old = row.hash;
+    row.hash = md5(original.hash);
+    while (taken(row.hash)) row.hash = md5(row.hash);
+    warn(`container_settings: there is more than one row with the hash '${old}', number ${row.id} now has '${row.hash}'`);
+}, { preferred: isContainerHash });
+
+const isKnownSetting = (name) => KNOWN_SETTINGS.includes(name);
+const fixSettings = (rows, warn) => fixNames('settings', rows.map((row) => fixSetting(row, warn)), rows, warn,
+    { preferred: isKnownSetting, reserved: KNOWN_SETTINGS });
 
 /**
  * `rows` with everything upstream would refuse changed to something it takes.
  * No row is left out. `warn` is told of each change that matters.
  */
 function fixRows(table, rows, warn = () => {}) {
-    if (table === 'settings') return rows.map((row) => fixSetting(row, warn));
+    if (table === 'settings') return fixSettings(rows, warn);
     if (!COLUMNS[table]) return rows;
     const fixed = rows.map((row) => {
         const next = table === 'container_settings' ? fixCrons(row, warn) : { ...row };
@@ -157,14 +192,16 @@ function fixRows(table, rows, warn = () => {}) {
         }
         return next;
     });
-    if (table === 'container_groups') return fixGroups(fixed, warn);
-    return table === 'notification_link' || table === 'servers' ? fixNames(table, fixed, warn) : fixed;
+    if (table === 'container_settings') return fixHashes(fixed, rows, warn);
+    return table === 'container_groups' ? fixGroups(fixed, rows, warn) : fixNames(table, fixed, rows, warn);
 }
 
 function fixSetting(row, warn) {
     const value = row.value ?? '';
+    const name = fixColumn('settings', 'name', row.name);
+    if (name !== row.name) warn(`setting '${row.name}': the name is longer than Dockwatch can store. It is now '${name}'`);
     const { length } = COLUMNS.container_settings.frequency;
-    if (!CRON_SETTINGS.includes(row.name) || lengthOf(tidy(value)) <= length) return { ...row, value };
+    if (!CRON_SETTINGS.includes(name) || lengthOf(tidy(value)) <= length) return { ...row, name, value };
     warn(`setting ${row.name}: '${value}' is longer than the ${length} characters Dockwatch can store. It is now '${DEFAULT_CRON}'. Set a shorter one.`);
     return { ...row, value: DEFAULT_CRON };
 }

@@ -760,4 +760,33 @@ describe('data upstream would refuse', () => {
         open();
         expect(warn).not.toHaveBeenCalled();
     });
+
+    const a = 'a'.repeat(100);
+    const n = 'n'.repeat(150);
+
+    it('does not cost a row or a group link when hashes or names are the same once cut', () => {
+        writeV2(legacy(), `
+            INSERT INTO containers (id, hash, updates) VALUES (60, '${a}x', 2), (61, '${a}y', 3);
+            INSERT INTO groups_ (id, hash, name) VALUES (70, '${md5('g')}', 'g');
+            INSERT INTO group_container_links (group_id, container_id) VALUES (70, 60), (70, 61);
+            INSERT INTO settings (key, value) VALUES ('${n}1', 'one'), ('${n}2', 'two'), ('UPDATES', 'three');`).close();
+        const db = open();
+        expect(rows(db, 'container_settings').filter((r) => r.id >= 60).map((r) => [r.id, r.hash, r.updates])).toEqual([[60, a, 2], [61, md5(`${a}y`), 3]]);
+        expect(rows(db, 'container_group_link').filter((r) => r.group_id === 70).map((r) => r.container_id)).toEqual([60, 61]);
+        expect(settingsOf(db)).toMatchObject({ [n]: 'one', [`${'n'.repeat(146)} (2)`]: 'two', 'UPDATES (2)': 'three' });
+        expect(settingsOf(db).updates).not.toBe('three');
+    });
+
+    // Changed one at a time, where the old values of the others are still in the way
+    it('is also changed in a database that is in place', () => {
+        open().exec(`
+            INSERT INTO container_settings (id, hash) VALUES (60, '${a}x'), (61, '${a}'), (62, '${a}y'), (63, '${a.toUpperCase()}');
+            INSERT INTO settings (name, value) VALUES ('${n}1', 'one'), ('${n}', 'two'), ('${n.toUpperCase()}', 'three');
+            INSERT INTO servers (id, name, url, apikey) VALUES (50, '${n}1', 'http://p', 'k'), (51, '${n}', 'http://q', 'k');`);
+        const db = open();
+        expect(rows(db, 'container_settings').filter((r) => r.id >= 60).map((r) => r.hash)).toEqual([md5(`${a}x`), a, md5(`${a}y`), md5(a.toUpperCase())]);
+        expect(settingsOf(db)[n]).toBe('two');
+        expect(Object.values(settingsOf(db))).toEqual(expect.arrayContaining(['one', 'three']));
+        expect(rows(db, 'servers').find((r) => r.id === 51).name).toBe(n);
+    });
 });

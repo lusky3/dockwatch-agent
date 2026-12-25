@@ -248,3 +248,28 @@ describe('users and settings', () => {
         expect(t.getDb().prepare("SELECT value FROM settings WHERE name = 'migration'").get().value).toBe('022');
     });
 });
+
+describe('names and hashes upstream takes for the same', () => {
+    it('are refused for a setting, with nothing of the call saved', async () => {
+        await post('setting', { setting: 'mySetting', value: 'a' });
+        for (const name of ['MYSETTING', 'mysétting ', 'updatesfrequency', 'Migration']) {
+            const res = await t.post(db('settings'), { newSettings: { mySetting: 'b', [name]: 'c' } });
+            expect(res.status, name).toBe(400);
+            expect(res.body.error).toContain('already in use');
+        }
+        expect((await t.post(db('settings'), { newSettings: { twice: '1', Twice: '2' } })).status).toBe(400);
+        expect(await get('settings')).toMatchObject({ mySetting: 'a' });
+        expect(await get('settings')).not.toHaveProperty('twice');
+        expect((await t.post(db('setting'), { setting: 'mySetting', value: 'c' })).status).toBe(200);
+        t.getDb().prepare("DELETE FROM settings WHERE name = 'mySetting'").run();
+    });
+
+    it('are refused for a container', async () => {
+        await post('container/add', { hash: 'abc' });
+        expect((await t.post(db('container/add'), { hash: 'ABC' })).status).toBe(400);
+        expect((await t.get(db('container/hash?hash=ABC'))).status).toBe(400);
+        // Added again, it is left as it is
+        expect((await t.post(db('container/add'), { hash: 'abc' })).status).toBe(200);
+        expect(Object.values(await get('containers')).map((row) => row.hash)).toEqual(['abc']);
+    });
+});
