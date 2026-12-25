@@ -7,7 +7,8 @@ const { runJson } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
 const { getExpandedProcessList } = require('../utils/processList');
 const { skipReason, isSelf } = require('../utils/safety');
-const { getContainerRow } = require('../utils/settings');
+const { isDisabled, SCHEDULES } = require('../utils/schedule');
+const { getSettings, getContainerRow } = require('../utils/settings');
 const update = require('./update');
 
 const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
@@ -55,6 +56,9 @@ async function holdOf(name, id) {
     if (updating) return { reason: `not restarted, ${updating}, which uses its network, is being updated`, result: 0 };
     // The list can be minutes old by now, and an earlier restart may have covered this one
     if (!isUnhealthy(await inspectNow(name))) return { reason: 'no longer running and unhealthy, left alone', result: null };
+    // The settings last, as someone may just have changed them
+    if (isDisabled(SCHEDULES.health, getSettings())) return { reason: 'not restarted, the task has been turned off', result: 0 };
+    if (!truthy(getContainerRow(name)?.restartUnhealthy)) return { reason: 'not restarted, restarting it when unhealthy has been turned off', result: 0 };
     return null;
 }
 

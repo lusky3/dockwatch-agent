@@ -294,6 +294,20 @@ describe('after waiting for a prune', () => {
         expect(restarts()).toEqual([]);
     });
 
+    it.each([
+        ['its restart', () => t.getDb().prepare('UPDATE container_settings SET restartUnhealthy = 0 WHERE hash = ?').run(md5('web')), 'restarting it when unhealthy has been turned off'],
+        ['the task', () => t.getDb().prepare("UPDATE settings SET value = '1' WHERE name = 'taskHealthDisabled'").run(), 'the task has been turned off'],
+    ])('reports but does not restart one when %s was turned off', async (_, turnOff, reason) => {
+        add('web');
+        try {
+            expect(await meanwhile(job, turnOff)).toEqual({ notifications: [alert('web', 0)] });
+            expect(restarts()).toEqual([]);
+            expect(logged()).toContain(`web: not restarted, ${reason}`);
+        } finally {
+            t.getDb().prepare("UPDATE settings SET value = '0' WHERE name = 'taskHealthDisabled'").run();
+        }
+    });
+
     it('does not start a dependent that was stopped', async () => {
         const web = add('web');
         add('dep', { status: 'healthy', network: `container:${web.Id}` });

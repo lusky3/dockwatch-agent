@@ -15,6 +15,7 @@ const { truthy } = require('../middleware/params');
 
 const ACTION_TIMEOUT_MS = 150_000;
 const LONG_TIMEOUT_MS = 15 * 60_000;
+const INSPECT_TIMEOUT_MS = 15_000;
 
 const send = (res, result) => res.json({ code: 200, response: { result } });
 
@@ -231,14 +232,17 @@ const postContainerCreate = mutate(async (params) => {
 const getCreateCompose = async (req, res) => {
     const { name } = req.params_;
     if (!name) return res.status(400).json({ code: 400, error: 'Missing required param(s)' });
+    // dockerode has no limit of its own
+    const abortSignal = AbortSignal.timeout(INSPECT_TIMEOUT_MS);
     try {
         const container = getDocker().getContainer(assertRef(name));
-        const data = await container.inspect();
+        const data = await container.inspect({ abortSignal });
         const compose = buildComposeFromInspect(data);
         res.json({ code: 200, response: { result: compose } });
     } catch (error) {
         const status = error.status || 500;
-        res.status(status).json({ code: status, error: error.message });
+        const message = abortSignal.aborted ? 'Docker did not answer the inspect request' : error.message;
+        res.status(status).json({ code: status, error: message });
     }
 };
 

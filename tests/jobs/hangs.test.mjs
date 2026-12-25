@@ -2,6 +2,7 @@
 // guard may wait for ever, also when Docker takes a request and never answers.
 import { createRequire } from 'module';
 import childProcess from 'node:child_process';
+import http from 'node:http';
 import { loadApp, lines } from '../helpers/app.mjs';
 
 const require = createRequire(import.meta.url);
@@ -136,6 +137,26 @@ it('waits out the grace period of a container it stops for the API', async () =>
     await t.post('/api/docker/container/restart', { name: id('a').slice(0, 12) });
     const timeouts = t.calls.filter(({ args }) => args[1] !== 'inspect').map(({ args, opts }) => [args[1], opts.timeout]);
     expect(timeouts).toEqual([['stop', 630_000], ['start', 150_000]]);
+});
+
+it('ends an inspect for create/compose that a real server never answers', async () => {
+    const Docker = require('dockerode');
+    const server = http.createServer(() => {});
+    await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => timeout(50));
+    getDocker._setInstance(new Docker({ protocol: 'http', host: '127.0.0.1', port: server.address().port }));
+    try {
+        const res = await t.get('/api/docker/create/compose?name=web');
+        expect(res.status).toBe(500);
+        expect(res.body).toEqual({ code: 500, error: 'Docker did not answer the inspect request' });
+        expect(spy).toHaveBeenCalledWith(15_000);
+    } finally {
+        spy.mockRestore();
+        getDocker._setInstance(null);
+        server.closeAllConnections();
+        server.close();
+    }
 });
 
 describe('a command that does not end, even when killed', () => {
