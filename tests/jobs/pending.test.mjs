@@ -436,6 +436,16 @@ describe('someone who takes a container down while the undoing of its update is 
         expectBackAndDown();
     });
 
+    it('is understood by the start of an ID while Docker does not say which that is', async () => {
+        await blocked(BLOCKS[0][1]);
+        host.hangs = (args) => args[1] === 'inspect';
+        await api('stop', { name: id('a').slice(0, 12) });
+        host.hangs = () => false;
+        BLOCKS[0][2]();
+        await recover();
+        expectBackAndDown();
+    });
+
     it.each(['stop', 'kill', 'remove'])('has the %s carried out although the journal cannot be written', async (action) => {
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         await blocked(BLOCKS[0][1]);

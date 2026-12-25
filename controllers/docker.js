@@ -150,7 +150,8 @@ function toStayDown(ref, fn) {
     pending.drop(ref);
     return inOrderOf(ref, (name) => {
         pending.drop(ref);
-        leaveDown((entry) => entry.name === name || entry.id === ref);
+        // The start of an ID too, for when Docker cannot say which container that is
+        leaveDown((entry) => entry.name === name || (/^[0-9a-f]+$/.test(ref) && entry.id.startsWith(ref)));
         return fn();
     });
 }
