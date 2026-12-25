@@ -88,7 +88,7 @@ The paused, `--rm`, swarm, shared namespace and socket proxy rules, and the agen
 - Volumes: **only unnamed ones** that no container uses. Named volumes are never pruned, unlike in Dockwatch itself. This needs Docker API 1.42 (Docker 23) or later. With an older one volumes are not pruned at all, because Docker would remove named ones too.
 - Networks: those that no container uses.
 
-Nothing is pruned while an update, a scheduled or health restart, or a scheduled restart or Compose command is running, or while an update is unfinished. The log of `prune` then says why. It names the containers if an update has yet to be finished or undone.
+Nothing is pruned while an update, a scheduled or health restart, or a scheduled restart or Compose command is running, or while an update is unfinished. The same goes for the steps of an update by the primary: from a pull or a removal until 15 minutes after the last step, or until the new container is started, but for 3 hours at most. The log of `prune` then says why. It names the containers if an update has yet to be finished or undone, or if Docker has yet to finish a stop, start or create.
 
 ### Scheduled commands
 
@@ -100,20 +100,29 @@ A Compose command that can remove volumes is refused: one with `-v`, `--volumes`
 
 - An update that fails is tried again each time the schedule comes round, with a short outage each time. Set such a container to check only until the image is fixed.
 - A failed update is announced only as "update available". The reason is in the log of `pulls`.
-- If the old container cannot be started after a failed update, the agent tries again on each run of `pulls`. Until it runs, or you remove it, that container and those updated with it are not updated, and nothing is pruned. One of those that runs again and that you then stop is left stopped.
+- If the old container cannot be started after a failed update, the agent tries again every minute, also when the `pulls` task is off. Until it runs, or you remove it, that container and those updated with it are not updated, and nothing is pruned. One of those that runs again and that you then stop is left stopped.
 - A container that starts to fail more than 5 seconds after its update is not put back.
 - When the clocks go back, a job set for the repeated hour runs twice. When they go forward, one set for the skipped hour does not run that day.
 - A container that is on several networks keeps the MAC addresses it had on all but the first, including those Docker generated.
 - An update keeps the container's hostname. If you set none, that is the short ID of the first container.
 - An image whose tag was given to a new local build cannot be updated: Docker may no longer have the details of the old image. Recreate the container once.
 - A registry without TLS has to be allowed first. Set `REGCTL_CONFIG=/config/regctl.json` on the agent and run `docker exec dockwatch-agent regctl registry set --tls disabled <host:port>`.
-- Pruning does not know of an update that the primary is doing by hand.
 
 ## Slow operations
 
 The primary waits `remoteServerTimeout` seconds (20 by default) for each call, then reports a failure. Raise it on the primary if pulls or stops on an agent host take longer. The agent still finishes what it started, and holds a create until the pull of its image is done.
 
-The agent itself waits for Docker for a limited time, so that a daemon that hangs cannot block a container's queue or a job: 15 minutes for a pull, a prune and a compose command, 5 minutes for a create, and 2.5 minutes for other actions, or longer if the container has a longer stop timeout or shutdown delay (up to an hour). If Docker still makes a container after its create was reported as failed, that is left in place, not started. The next create of that name replaces it, unless it has been started or the agent was restarted since.
+The agent itself waits for Docker for a limited time, so that a daemon that hangs cannot block a container's queue or a job: 15 minutes for a pull, a prune and a compose command, 5 minutes for a create, and 2.5 minutes for other actions, or longer if the container has a longer stop timeout or shutdown delay (up to an hour).
+
+Docker can still carry out what the agent no longer waits for. So the agent keeps a record of it, also over its own restart, and sees to it every 15 seconds, or a minute after a failure, whatever tasks are turned off. The log of `pulls` says what it did.
+
+- **A stop that comes late**, in an update or a restart: the container is started again, and so are those on its network. The agent waits for such a stop until the container has run for a day. Until then it is not updated and nothing is pruned, and if you stop it with Docker itself rather than through Dockwatch, it is started again once.
+- **A removal that is not finished when the new container is to be created**: the answer to the create says that the agent goes on trying. It removes the old container, creates the new one, and starts it if the old one ran.
+- **A create without an answer**: the same. To call it off, remove the container in Dockwatch, or create one of that name yourself.
+
+The record is `pending-actions.json` in `/config`. It can hold the environment of a container until that is created, and only the agent's user can read it.
+
+What the agent cannot see to: a container whose create never reached it, since only the primary has its settings, and a Compose command that was cut off. Run the update or the command again.
 
 ## Upgrading from 2.0
 
@@ -164,7 +173,7 @@ Version 2.0 is a breaking release. Stop the 1.x container and **back up `/config
 
 A full Dockwatch can take the agent's place on the same `/config` volume. It imports the agent's database on its first start, with the container settings and schedules, groups, notification senders, servers and settings. Scheduled commands and the other stored files are used as they are. It keeps the agent's API key.
 
-1. Finish updates first: `docker ps -a --filter name=dwa-old` must list nothing, and the log of `pulls` no unfinished update. A full Dockwatch does not know what to do with a container the agent has set aside.
+1. Finish updates first: `docker ps -a --filter name=dwa-old` must list nothing, and the log of `pulls` no unfinished update. `pending-actions.json` must not be in `/config`, or the agent still has something to finish. A full Dockwatch does not know what to do with a container the agent has set aside.
 2. Upgrade the agent to 2.1 or later and let it start once. The database of an earlier version is not imported.
 3. Stop and remove the agent's container, but keep the volume. The two must not run at the same time.
 4. Back up the volume. If you move to another volume or host, copy all of `/config`. Of the database, take every file whose name starts with `dockwatch.db`: one ending in `-journal` or `-wal` holds data too.

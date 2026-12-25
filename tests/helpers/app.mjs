@@ -18,13 +18,15 @@ export function loadApp() {
     const getDb = require('../../utils/database.js');
     const fileStore = require('../../utils/fileStore.js');
 
+    const pending = require('../../utils/pending.js');
+
     const calls = [];
     let responder = () => ({});
     cli._setExec((file, args, opts, cb) => {
         const call = { args, opts, input: '' };
         calls.push(call);
-        const { code = 0, stdout = '', stderr = '' } = responder(args) || {};
-        const error = code ? Object.assign(new Error('failed'), { code }) : null;
+        const { code = 0, stdout = '', stderr = '', timedOut = false } = responder(args) || {};
+        const error = code || timedOut ? Object.assign(new Error('failed'), timedOut ? { killed: true } : { code }) : null;
         const child = { stdin: { on: () => {}, end: (data) => { call.input = data ?? ''; } } };
         // Answer after the caller has written stdin
         setImmediate(() => cb(error, stdout, stderr));
@@ -39,14 +41,20 @@ export function loadApp() {
         dir,
         getDb,
         fileStore,
+        pending,
         calls,
         /** Argument arrays of every docker call so far. */
         args: () => calls.map((c) => c.args),
         /** The same without the looks at a container before its stop. */
         actions: () => calls.map((c) => c.args).filter((args) => args[0] !== 'container' || args[1] !== 'inspect'),
-        /** fn(args) returns {stdout, stderr, code} */
+        /** fn(args) returns {stdout, stderr, code}, or {timedOut: true} */
         docker: (fn) => { responder = fn; },
-        reset: () => { calls.length = 0; responder = () => ({}); },
+        reset: () => {
+            calls.length = 0;
+            responder = () => ({});
+            fs.rmSync(pending.FILE, { force: true });
+            pending._reload();
+        },
         get: (url) => supertest(app).get(url).set(auth),
         post: (url, body) => supertest(app).post(url).set(auth).send(body),
     };

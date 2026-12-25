@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DIND="dwa-dind-$$-${RANDOM}"
 KEY="dind-test-key"
 REPO="localhost:5000"
-CASES=6
+CASES=7
 PASSED=0
 ERRORS=0
 
@@ -263,6 +263,48 @@ prune_volumes() {
     is 'an unnamed volume of a stopped container is kept' "$(exists volume "$used")" yes
 }
 
+# post <file> <endpoint> <json>: api() in the background, with the answer in a file
+post() { api "$2" "$3" >"$1" 2>/dev/null & }
+
+hung_docker() {
+    local tmp inspect replaced restarted shim
+    tmp=$(mktemp -d)
+    for name in replaced restarted; do d run -d -q --name "$name" alpine:3 sleep 9999 >/dev/null; done
+    replaced=$(field replaced '{{.Id}}')
+    restarted=$(field restarted '{{.State.StartedAt}}')
+    inspect=$(d container inspect replaced | base64 -w0)
+    # The inspect data is sent as a string within the JSON
+    inspect=$(d exec agent node -e 'console.log(JSON.stringify({ inspect: Buffer.from(process.argv[1], "base64").toString() }))' "$inspect")
+    api docker/container/stop '{"name":"replaced"}' >/dev/null
+
+    # The daemon takes requests and does not answer
+    inner pkill -STOP -x dockerd
+    post "$tmp/remove" docker/container/remove '{"name":"replaced"}'
+    sleep 1
+    post "$tmp/create" docker/container/create "$inspect"
+    # Each asks for the container first, for 15 seconds, or 10 more
+    sleep 60
+    is 'the create says that the agent goes on' "$(grep -c 'goes on trying' "$tmp/create")" 1
+    inner pkill -CONT -x dockerd
+    wait_for 'the replacement' 120 inner sh -c "docker container inspect -f '{{.Id}} {{.State.Status}}' replaced | grep running | grep -v $replaced"
+    is_not 'the container whose removal was given up on is a new one' "$(field replaced '{{.Id}}')" "$replaced"
+
+    # The daemon takes the stop and does not get it done, so that it comes after the start
+    shim="containerd-shim.*$(field restarted '{{.Id}}')"
+    inner pkill -STOP -f "$shim"
+    post "$tmp/restart" docker/container/restart '{"name":"restarted"}'
+    # Given up on after 150 seconds, or 10 more
+    sleep 170
+    is 'the restart has been answered' "$(grep -c 'timed out\|restarted' "$tmp/restart")" 1
+    is 'to Docker it still runs' "$(field restarted '{{.State.StartedAt}} {{.State.Status}}')" "$restarted running"
+    inner pkill -CONT -f "$shim"
+    wait_for 'the late stop' 60 logged 'starting restarted, which is down'
+    wait_for 'the start after it' 60 inner sh -c "docker container inspect -f '{{.State.Status}}' restarted | grep running"
+    is_not 'the container whose stop came late was started again' "$(field restarted '{{.State.StartedAt}}')" "$restarted"
+    is 'nothing is left to do for it' "$(d exec agent sh -c 'cat /config/pending-actions.json 2>/dev/null' | grep -c '"restarted":' || true)" 0
+    rm -r "$tmp"
+}
+
 if [[ -z "${IMAGE:-}" ]]; then
     IMAGE=dockwatch-agent:test
     docker build -t "$IMAGE" "$HERE/../.."
@@ -287,6 +329,7 @@ case_of 'A container that only has the suffix of a set aside one is left alone' 
 case_of 'A failed update puts the old container back' update_broken
 case_of 'An unhealthy container is restarted' restart_unhealthy
 case_of 'A prune removes only unnamed unused volumes' prune_volumes
+case_of 'A Docker that hangs leaves no container down or gone' hung_docker
 
 if [[ $PASSED -ne $CASES ]]; then
     echo "FAIL $PASSED/$CASES"

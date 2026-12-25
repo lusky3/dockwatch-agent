@@ -5,20 +5,21 @@ const { truthy } = require('../middleware/params');
 const { orphanImages, orphanVolumes, orphanNetworks } = require('../utils/containerActions');
 const { runStrict } = require('../utils/dockerCli');
 const { clearCache } = require('../utils/processList');
+const pending = require('../utils/pending');
 const { whilePruning } = require('../utils/pruneLock');
 const update = require('./update');
 
 const PRUNE_TIMEOUT_MS = 15 * 60_000;
 
 /**
- * Why nothing may be pruned now, or null. What an update has pulled or set aside
- * is used by no running container, and would go.
+ * Why nothing may be pruned now, or null. What an update, of the agent or by a
+ * primary, has pulled or set aside is used by no running container, and would go.
  */
 function blocker() {
     const names = [...update.replacing()];
     if (names.length) return `${names.join(', ')} is being updated`;
     if (update.updating()) return 'an update or restart is in progress';
-    if (!update.unfinished()) return null;
+    if (!update.unfinished()) return pending.pruneBlocker();
     return `an earlier update is unfinished (${[...update.unfinishedNames()].join(', ')}), the log of the pulls job says why`;
 }
 

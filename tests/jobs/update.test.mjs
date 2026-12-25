@@ -129,7 +129,8 @@ describe('replaceContainer', () => {
             await replace('web');
             // The results of the pull are flushed before it
             const start = steps.indexOf('rename') - 1;
-            expect(steps.slice(start, start + 4)).toEqual(['file', 'rename', 'directory', 'stop']);
+            // The stop itself is on record too, see utils/pending.js
+            expect(steps.slice(start, start + 6)).toEqual(['file', 'rename', 'directory', 'file', 'directory', 'stop']);
         });
 
         it('does without the flush of its directory where that is not supported', async () => {

@@ -11,11 +11,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
+    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, sendStop, sendStart, orThrow, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
 } = require('../utils/containerActions');
 const { unknownVolume } = require('../utils/createPayload');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
-const { CONFIG_DIR } = require('../utils/fileStore');
+const { CONFIG_DIR, writeRecord } = require('../utils/fileStore');
+const pending = require('../utils/pending');
 const { clearCache } = require('../utils/processList');
 const withoutImageDefaults = require('../utils/imageDefaults');
 const { withOwnMac } = require('../utils/macAddress');
@@ -43,15 +44,19 @@ function reasonOf(error) {
 // --- Docker, with every failure a rejection ---
 
 const change = (args, timeoutMs = ACTION_TIMEOUT_MS) => runStrict(args, { timeoutMs });
-const start = (name) => {
-    const { args, timeoutMs } = startCommand(name);
-    return change(args, timeoutMs);
-};
+// The journal says that it is to run
+const start = async (name) => orThrow(await sendStart(name, { recorded: true }));
 const rename = (from, to) => change(['container', 'rename', from, to]);
 
-function stop(name, row) {
-    const { args, timeoutMs } = stopCommand(name, row);
-    return change(args, timeoutMs);
+/**
+ * Stops one that is to run again, or to be replaced. If Docker does not finish that in time, it
+ * stays on record as one to start again, also once the update is undone: the stop can still come.
+ */
+async function stop(name, row) {
+    const result = await sendStop(name, row, { wanted: true });
+    // From here on the journal has it
+    pending.settled(name);
+    orThrow(result);
 }
 
 /** Inspect data, or null if there is no such thing. Rejects if Docker cannot say. */
@@ -112,35 +117,12 @@ function readJournal() {
     return Object.fromEntries(Object.entries(stored ?? {}).filter(([, group]) => isGroup(group)));
 }
 
-/** Makes a rename last through a power cut. Not every file system can, which is no reason to refuse updates. */
-function flushDirectory(dir) {
-    let fd;
-    try {
-        fd = fs.openSync(dir, 'r');
-        fs.fsyncSync(fd);
-    } catch {
-        // The file itself has been flushed
-    } finally {
-        if (fd !== undefined) fs.closeSync(fd);
-    }
-}
-
 /** Records a group, or drops it when it is null. The file is never half written. */
 function writeJournal(name, group) {
     const journal = readJournal();
     if (group) journal[name] = group;
     else delete journal[name];
-    if (!Object.keys(journal).length) return fs.rmSync(JOURNAL, { force: true });
-    fs.mkdirSync(CONFIG_DIR, { recursive: true });
-    const file = fs.openSync(`${JOURNAL}.tmp`, 'w', 0o600);
-    try {
-        fs.writeFileSync(file, JSON.stringify(journal));
-        fs.fsyncSync(file);
-    } finally {
-        fs.closeSync(file);
-    }
-    fs.renameSync(`${JOURNAL}.tmp`, JOURNAL);
-    flushDirectory(CONFIG_DIR);
+    writeRecord(JOURNAL, Object.keys(journal).length ? journal : null);
 }
 
 /** Whether an update still has to be finished or undone by recover(). */
@@ -406,7 +388,10 @@ async function removeOld({ name, id }, log) {
     const old = await findById(id);
     if (!old) return;
     // Docker itself starts a restart: always container when the daemon restarts
-    if (old.State.Running) await stop(aside(name), old);
+    if (old.State.Running) {
+        const { args, timeoutMs } = stopCommand(aside(name), old);
+        await change(args, timeoutMs);
+    }
     log(`removing the old ${name}`);
     await change(['container', 'rm', id]);
 }
@@ -441,6 +426,7 @@ async function swap({ name, wasRunning }, row, dependencies, log) {
 
 function refuseUnfinished(name) {
     if (unfinishedNames().has(name)) throw new Error(`an earlier update of ${name} is unfinished`);
+    if (pending.isBusy(name)) throw new Error(`Docker has yet to finish an earlier stop, start or create of ${name}`);
 }
 
 /** Rejects, as 'held', if the pulled image must not be used. */
@@ -477,7 +463,12 @@ async function undo(parent, containers, error, log) {
     const reason = reasonOf(error);
     log(`update of ${parent} failed: ${reason}`);
     try {
-        return [reason, ...await restoreGroup(parent, containers, log)].join('; ');
+        const problems = await restoreGroup(parent, containers, log);
+        for (const { name } of containers.filter((entry) => pending.isBusy(entry.name))) {
+            problems.push(`Docker has yet to finish a stop of ${name}, which is started again when that takes it down`);
+            log(problems.at(-1));
+        }
+        return [reason, ...problems].join('; ');
     } catch (restoreError) {
         const problem = `not restored yet: ${reasonOf(restoreError)}`;
         log(`${parent} is ${problem}`);
@@ -602,8 +593,15 @@ async function setAsideNames() {
     return names.filter((name) => name.endsWith(SUFFIX) && !name.includes('/')).map((name) => name.slice(0, -SUFFIX.length)).filter(Boolean);
 }
 
-/** Finishes or undoes what a killed or cut off update left behind. Never rejects. */
-async function recover(log = console.log) {
+let recovering = null;
+
+/** Finishes or undoes what a killed or cut off update left behind. Never rejects. A call during another shares that. */
+function recover(log = console.log) {
+    recovering ??= recoverAll(log).finally(() => { recovering = null; });
+    return recovering;
+}
+
+async function recoverAll(log) {
     const attempt = async (what, fn) => {
         try {
             await fn();

@@ -12,6 +12,7 @@ const getDb = require('./utils/database');
 const { upgradeFiles } = require('./utils/fileStore');
 const schedule = require('./utils/schedule');
 const { recover } = require('./jobs/update');
+const recovery = require('./jobs/recovery');
 const { logSummary } = require('./utils/summary');
 require('./jobs');
 
@@ -150,7 +151,8 @@ app.listen(PORT, (error) => {
     console.log(`Dockwatch Agent listening on port ${PORT}`);
     // First, so that no job sees a container an update left set aside. Neither ever rejects.
     if (require.main === module) {
-        recover(schedule.logger('pulls')).then(() => logSummary(schedule.logger('summary'))).then(() => schedule.start());
+        const log = schedule.logger('pulls');
+        recover(log).then(() => recovery.start(log)).then(() => logSummary(schedule.logger('summary'))).then(() => schedule.start());
     }
 });
 

@@ -23,6 +23,8 @@ export function fakeHost(t) {
         /** Names whose new containers start but do not stay up. An added one does so with `looping` set. */
         crashing: new Set(),
         down: false,
+        /** hangs(args): the command is given up on. Docker carries it out only when land() is called. */
+        hangs: () => false,
         /** fail(args) returns stderr for a command that is to fail, before it does anything. */
         fail: () => null,
         /** onCreate(name) may throw. */
@@ -80,7 +82,10 @@ export function fakeHost(t) {
 
     const commands = {
         stop(c) { c.State.Running = false; },
+        kill(c) { c.State.Running = false; },
         start(c) {
+            // As Docker, which then says the same as after a start
+            if (c.State.Running) return undefined;
             for (const mode of ['NetworkMode', 'PidMode', 'IpcMode']) {
                 const parent = refOf(c.HostConfig[mode]);
                 if (parent && !host.find(parent)?.State.Running) return refused(`cannot join ${mode} of a non running container: ${parent}`);
@@ -154,7 +159,15 @@ export function fakeHost(t) {
         throw new Error(`unexpected docker ${args.join(' ')}`);
     }
 
+    const late = [];
+    /** Docker carries out what was given up on. */
+    host.land = () => late.splice(0).forEach(answer);
+
     t.docker((args) => {
+        if (host.hangs(args)) {
+            late.push(args);
+            return { timedOut: true };
+        }
         if (host.down) return { code: 1, stderr: 'Cannot connect to the Docker daemon. Is the docker daemon running?' };
         const stderr = host.fail(args);
         if (stderr) return { code: 1, stderr };
@@ -167,7 +180,7 @@ export function fakeHost(t) {
         t.calls.push({ args: ['API create', name] });
         if (host.down) throw new Error('connect ECONNREFUSED');
         await host.onCreate(name);
-        if (host.containers.some((c) => nameOf(c) === name)) throw new Error(`Conflict. The container name "/${name}" is already in use`);
+        if (host.containers.some((c) => nameOf(c) === name)) throw Object.assign(new Error(`Conflict. The container name "/${name}" is already in use`), { statusCode: 409 });
         const row = host.add(name, { id: `${created += 1}`.padStart(64, 'e'), image: body.Image, imageId: host.tags[body.Image] ?? sha('1'), running: false });
         // As sent, through JSON, so that a field the payload loses is lost here too
         const sent = JSON.parse(JSON.stringify(body));

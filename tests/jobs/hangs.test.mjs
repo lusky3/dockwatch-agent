@@ -19,7 +19,7 @@ const id = (char) => char.repeat(64);
 const inspect = JSON.stringify([{ Name: '/web', Config: { Image: 'nginx' }, HostConfig: {} }]);
 const create = async () => (await t.post('/api/docker/container/create', { inspect })).body.response.result;
 const tick = () => new Promise((resolve) => { setTimeout(resolve, 20); });
-const NO_ANSWER = 'Docker did not answer the create request';
+const NO_ANSWER = 'Docker did not answer the create request. The agent goes on trying.';
 
 /** A docker CLI that answers nothing, not even to being killed. */
 function hungCli() {

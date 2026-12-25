@@ -71,6 +71,34 @@ function replaceFile(fp, text) {
     }
 }
 
+/** Makes a rename last through a power cut. Not every file system can, which is no reason to refuse updates. */
+function flushDirectory(dir) {
+    let fd;
+    try {
+        fd = fs.openSync(dir, 'r');
+        fs.fsyncSync(fd);
+    } catch {
+        // The file itself has been flushed
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+/** Writes one of the agent's own records in CONFIG_DIR, for its eyes only, or removes it when it is null. The file is never half written. */
+function writeRecord(file, record) {
+    if (!record) return fs.rmSync(file, { force: true });
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    const fd = fs.openSync(`${file}.tmp`, 'w', 0o600);
+    try {
+        fs.writeFileSync(fd, JSON.stringify(record));
+        fs.fsyncSync(fd);
+    } finally {
+        fs.closeSync(fd);
+    }
+    fs.renameSync(`${file}.tmp`, file);
+    flushDirectory(CONFIG_DIR);
+}
+
 /**
  * Up to 2.0 the file had the endpoint's name. If upstream's file is there too, the
  * one written last counts. The old one stays, for going back to 2.0.
@@ -146,4 +174,4 @@ function upgradeFiles() {
     }
 }
 
-module.exports = { readJsonFile, writeJsonFile, upgradeFiles, replaceFile, followLinks, keepAccess, fileName, FILES, CONFIG_DIR };
+module.exports = { readJsonFile, writeJsonFile, upgradeFiles, replaceFile, writeRecord, followLinks, keepAccess, fileName, FILES, CONFIG_DIR };
