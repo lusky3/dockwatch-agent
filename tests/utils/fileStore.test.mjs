@@ -118,6 +118,35 @@ describe('FileStore Utility', () => {
             expect(fs.statSync(at('real.json')).mode & 0o777).toBe(0o600);
         });
 
+        it('keeps permissions the umask would take away', () => {
+            writeJsonFile('state', { a: 1 });
+            fs.chmodSync(at('state.json'), 0o666);
+            // A worker cannot set the umask, so the open does what it would do
+            const { openSync } = fs;
+            vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => openSync(file, flags, mode === undefined ? mode : mode & ~0o077));
+            writeJsonFile('state', { a: 2 });
+            expect(fs.statSync(at('state.json')).mode & 0o777).toBe(0o666);
+        });
+
+        it.each([[0, 1], [1000, 0]])('keeps the owner if it may (uid %i)', (uid, times) => {
+            writeJsonFile('state', { a: 1 });
+            const { uid: owner, gid } = fs.statSync(at('state.json'));
+            vi.spyOn(process, 'getuid').mockReturnValue(uid);
+            const chown = vi.spyOn(fs, 'chownSync').mockImplementation(() => { throw new Error('EPERM'); });
+            writeJsonFile('state', { a: 2 });
+            expect(chown).toHaveBeenCalledTimes(times);
+            if (times) expect(chown).toHaveBeenCalledWith(expect.any(String), owner, gid);
+            expect(stored('state.json')).toEqual({ a: 2 });
+        });
+
+        it('goes through a link to a file that is not there yet', () => {
+            fs.mkdirSync(at('real'), { recursive: true });
+            fs.symlinkSync('real/state.json', at('state.json'));
+            writeJsonFile('state', { a: 1 });
+            expect(fs.lstatSync(at('state.json')).isSymbolicLink()).toBe(true);
+            expect(stored('real/state.json')).toEqual({ a: 1 });
+        });
+
         it('goes into the file if that is a mount, which nothing can replace', () => {
             writeJsonFile('state', { a: 1 });
             failOn('renameSync', 'EBUSY');

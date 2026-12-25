@@ -21,23 +21,48 @@ function filePath(name) {
     return resolved;
 }
 
+/** Where a link leads to, also if nothing is there. A rename would replace the link, and SQLite keeps its side files there. */
+function followLinks(file) {
+    try {
+        return fs.realpathSync(file);
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        const link = fs.lstatSync(file, { throwIfNoEntry: false });
+        return link?.isSymbolicLink() ? followLinks(path.resolve(path.dirname(file), fs.readlinkSync(file))) : file;
+    }
+}
+
+/** Gives `file` the owner and permissions of what it replaces. Only root can give files away. */
+function keepAccess(file, { uid, gid, mode }) {
+    if (process.getuid?.() === 0) {
+        try {
+            fs.chownSync(file, uid, gid);
+        } catch {
+            // Not on every file system
+        }
+    }
+    // After the owner, and not left to the umask
+    fs.chmodSync(file, mode & 0o777);
+}
+
 /** Whether the file cannot be replaced, as when it is a mount itself or its directory is read-only. */
 const cannotReplace = (error) => ['EBUSY', 'EXDEV', 'EACCES', 'EPERM', 'EROFS'].includes(error.code);
 
 /** The file is never seen, or left behind, with only a part of `text`. */
 function replaceFile(fp, text) {
     const old = fs.statSync(fp, { throwIfNoEntry: false });
-    const file = old ? fs.realpathSync(fp) : fp;
+    const file = followLinks(fp);
     const partial = `${file}.new`;
     try {
         fs.rmSync(partial, { force: true });
-        const fd = fs.openSync(partial, 'wx', old ? old.mode & 0o777 : 0o666);
+        const fd = fs.openSync(partial, 'wx', old ? 0o600 : 0o666);
         try {
             fs.writeFileSync(fd, text, 'utf8');
             fs.fsyncSync(fd);
         } finally {
             fs.closeSync(fd);
         }
+        if (old) keepAccess(partial, old);
         fs.renameSync(partial, file);
     } catch (error) {
         fs.rmSync(partial, { force: true });
@@ -121,4 +146,4 @@ function upgradeFiles() {
     }
 }
 
-module.exports = { readJsonFile, writeJsonFile, upgradeFiles, fileName, FILES, CONFIG_DIR };
+module.exports = { readJsonFile, writeJsonFile, upgradeFiles, replaceFile, followLinks, keepAccess, fileName, FILES, CONFIG_DIR };

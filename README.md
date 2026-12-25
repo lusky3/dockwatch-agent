@@ -129,7 +129,9 @@ mv my.db my.db.from-2.1
 cp -p my.db.replaced-<time> my.db
 ```
 
-If you then upgrade once more, the upgrade starts over from a `DB_PATH` of your own. At the usual place the agent goes on with the database it made the first time, does not read what 2.0 changed meanwhile, and warns of this at each start. To use the changes of 2.0, stop the agent, rename `/config/database/dockwatch.db`, and start it. To keep the newer settings, rename `/config/dockwatch.db`.
+If you then upgrade once more, the upgrade starts over from a `DB_PATH` of your own. At the usual place the agent goes on with the database it made the first time, does not read what 2.0 changed meanwhile, and warns of this at each start. To use the changes of 2.0 instead, stop the agent, rename `/config/database/dockwatch.db`, copy `/config/dockwatch.db` there (with its `-wal` file, if there is one), and start it. To keep the newer settings, rename `/config/dockwatch.db`.
+
+If you change `DB_PATH` or `CONFIG_PATH` later, the agent moves its current database to the new place. The one it came from stays, with a note next to it (`dockwatch.db.moved`) that says where the database went. If the current database is not where the note says, or more than one could be the current one, the agent does not start, and the log names them and says what to do. This is also so if you delete the database to start over: delete the note, and the 2.0 database with it, or that one is used again.
 
 Values that Dockwatch's own database cannot hold are changed on the way, and each change is in the agent's log as `[database]`:
 

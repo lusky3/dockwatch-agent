@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createRequire } from 'module';
+import fs from 'node:fs';
 import http from 'node:http';
 import Database from 'better-sqlite3';
 import { loadApp, lines } from '../helpers/app.mjs';
@@ -140,21 +141,24 @@ describe('access log', () => {
 
 describe('a failed migration', () => {
     it('is retried instead of leaving an unmigrated database in use', () => {
-        const file = `${t.dir}/broken.db`;
+        // Away from the database of the other tests, which would be a second one
+        const dir = `${t.dir}/failed-migration`;
+        fs.mkdirSync(dir);
+        const file = `${dir}/broken.db`;
         const db = new Database(file);
         // Blocks 002, which renames notification_link to this
         db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE containers (id INTEGER PRIMARY KEY, hash TEXT, updates, frequency, restartUnhealthy, disableNotifications, shutdownDelay, shutdownDelaySeconds); CREATE TABLE legacy_notification_links (x)');
         db.close();
-        const previous = process.env.DB_PATH;
-        process.env.DB_PATH = file;
-        delete require.cache[require.resolve('../../utils/database.js')];
+        const { DB_PATH, CONFIG_PATH } = process.env;
+        Object.assign(process.env, { DB_PATH: file, CONFIG_PATH: dir });
+        for (const name of ['database', 'databaseFile', 'fileStore']) delete require.cache[require.resolve(`../../utils/${name}.js`)];
         const getDb = require('../../utils/database.js');
-        expect(() => getDb()).toThrow();
+        expect(() => getDb()).toThrow('legacy_notification_links');
         const fix = new Database(file);
         fix.exec('DROP TABLE legacy_notification_links');
         fix.close();
         expect(getDb().prepare('SELECT url FROM servers').all()).toHaveLength(1);
         getDb._close();
-        process.env.DB_PATH = previous;
+        Object.assign(process.env, { DB_PATH, CONFIG_PATH });
     });
 });
