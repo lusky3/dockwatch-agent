@@ -1,21 +1,28 @@
 const Database = require('better-sqlite3');
-const path = require('node:path');
+const { databasePath, prepare, warnOfFullDockwatch } = require('./databaseFile');
+const { fixRows } = require('./limits');
+const upstreamSqlite = require('./migrations/003_upstream_sqlite');
 
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'config', 'dockwatch.db');
+const MIGRATIONS = [
+    require('./migrations/001_initial_schema'),
+    require('./migrations/002_upstream_schema'),
+    upstreamSqlite,
+];
+
+const DB_PATH = databasePath();
 
 let _db = null;
 
 function getDb() {
     if (!_db) {
-        const fs = require('node:fs');
-        const dir = path.dirname(DB_PATH);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-        const db = new Database(DB_PATH);
-        db.pragma('journal_mode = WAL');
-        db.pragma('foreign_keys = ON');
+        prepare(DB_PATH, { isCurrent, migrate });
+        warnOfFullDockwatch(DB_PATH);
+        const db = new Database(DB_PATH, { fileMustExist: true });
         try {
-            runMigrations(db);
+            // Not WAL: the data is then in this one file whenever nothing is being written
+            db.pragma('journal_mode = DELETE');
+            db.pragma('foreign_keys = ON');
+            refresh(db);
         } catch (error) {
             // Never keep a half set up handle: the next call must try again
             db.close();
@@ -26,92 +33,48 @@ function getDb() {
     return _db;
 }
 
-// The 1.x schema, which later migrations build on
-function createInitialSchema(db) {
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        );
+const hasTable = (db, name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
 
-        CREATE TABLE IF NOT EXISTS containers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            hash TEXT NOT NULL UNIQUE,
-            updates INTEGER DEFAULT 0,
-            frequency TEXT DEFAULT '',
-            restartUnhealthy INTEGER DEFAULT 0,
-            disableNotifications INTEGER DEFAULT 0,
-            shutdownDelay INTEGER DEFAULT 0,
-            shutdownDelaySeconds INTEGER DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS groups_ (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS group_container_links (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            group_id INTEGER NOT NULL,
-            container_id INTEGER NOT NULL,
-            FOREIGN KEY (group_id) REFERENCES groups_(id) ON DELETE CASCADE,
-            FOREIGN KEY (container_id) REFERENCES containers(id) ON DELETE CASCADE,
-            UNIQUE(group_id, container_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS notification_platforms (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            type TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS notification_triggers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            enabled INTEGER DEFAULT 1
-        );
-
-        CREATE TABLE IF NOT EXISTS notification_links (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            platform_id INTEGER NOT NULL,
-            trigger_ids TEXT NOT NULL DEFAULT '[]',
-            platform_parameters TEXT NOT NULL DEFAULT '{}',
-            sender_name TEXT NOT NULL DEFAULT '',
-            FOREIGN KEY (platform_id) REFERENCES notification_platforms(id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS servers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            host TEXT NOT NULL,
-            api_key TEXT NOT NULL
-        );
-    `);
+function isCurrent(db) {
+    if (!hasTable(db, 'migrations')) return false;
+    const applied = db.prepare('SELECT 1 FROM migrations WHERE name = ?');
+    return MIGRATIONS.every(({ name }) => applied.get(name));
 }
 
-const MIGRATIONS = [
-    { name: '001_initial_schema', up: createInitialSchema },
-    require('./migrations/002_upstream_schema'),
-];
-
-function runMigrations(db) {
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS migrations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            applied_at TEXT DEFAULT (datetime('now'))
-        );
-    `);
-    const applied = db.prepare('SELECT 1 FROM migrations WHERE name = ?');
-    const record = db.prepare('INSERT INTO migrations (name) VALUES (?)');
+/** @param {string} kind  who made the database: 'new', 'agent' or 'upstream' */
+function migrate(db, kind) {
+    db.pragma('foreign_keys = ON');
     // One transaction: a failed upgrade leaves the database as it was
     db.transaction(() => {
+        db.exec(`
+            CREATE TABLE IF NOT EXISTS migrations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                applied_at TEXT DEFAULT (datetime('now'))
+            );
+        `);
+        if (kind === 'upstream') upstreamSqlite.adopt(db);
+        const applied = db.prepare('SELECT 1 FROM migrations WHERE name = ?');
+        const record = db.prepare('INSERT INTO migrations (name) VALUES (?)');
         for (const migration of MIGRATIONS) {
             if (applied.get(migration.name)) continue;
-            migration.up(db);
+            if (kind !== 'upstream') migration.up(db);
             record.run(migration.name);
         }
+    })();
+}
+
+/** On every start: the key from the environment, and nothing upstream could not import. */
+function refresh(db) {
+    db.transaction(() => {
         db.prepare('UPDATE servers SET apikey = ? WHERE id = 1').run(process.env.DOCKWATCH_API_KEY || 'dockwatch');
+        for (const table of upstreamSqlite.TABLES) {
+            const rows = db.prepare(`SELECT * FROM ${table} ORDER BY id`).all();
+            fixRows(table, rows, (message) => console.warn(`[database] ${message}`)).forEach((row, i) => {
+                const changed = Object.keys(row).filter((column) => row[column] !== rows[i][column]);
+                if (changed.length) db.prepare(`UPDATE ${table} SET ${changed.map((column) => `${column} = @${column}`).join(', ')} WHERE id = @id`).run(row);
+            });
+        }
     })();
 }
 

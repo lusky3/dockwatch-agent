@@ -15,16 +15,17 @@ const MATTERMOST = 3;
 const SECRETS = { apikey: 'key-SECRET-1', botToken: '123:SECRET-2', url: 'https://mm.invalid/hooks/SECRET-3' };
 
 const db = () => t.getDb();
-const triggerIdOf = (name) => db().prepare('SELECT id FROM notification_triggers WHERE name = ?').get(name).id;
+const triggerIdOf = (name) => db().prepare('SELECT id FROM notification_trigger WHERE name = ?').get(name).id;
 
+let linkCount = 0;
 function addLink(platform, triggers, parameters) {
     const raw = typeof parameters === 'string' ? parameters : JSON.stringify(parameters ?? {
         [NOTIFIARR]: { apikey: SECRETS.apikey },
         [TELEGRAM]: { botToken: SECRETS.botToken, chatId: '-100' },
         [MATTERMOST]: { url: SECRETS.url, username: ' bot ' },
     }[platform]);
-    return Number(db().prepare('INSERT INTO notification_links (name, platform, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)')
-        .run('l', platform, raw, JSON.stringify(triggers.map((name) => String(triggerIdOf(name))))).lastInsertRowid);
+    return Number(db().prepare('INSERT INTO notification_link (name, platform_id, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)')
+        .run(`link ${linkCount += 1}`, platform, raw, JSON.stringify(triggers.map((name) => String(triggerIdOf(name))))).lastInsertRowid);
 }
 
 const respond = (status, body = {}) => new Response(JSON.stringify(body), { status });
@@ -47,8 +48,8 @@ const expectNoSecrets = (text) => {
 };
 
 beforeEach(() => {
-    db().prepare('DELETE FROM notification_links').run();
-    db().prepare("UPDATE settings SET value = 'node-a' WHERE key = 'serverName'").run();
+    db().prepare('DELETE FROM notification_link').run();
+    db().prepare("UPDATE settings SET value = 'node-a' WHERE name = 'serverName'").run();
     fs.rmSync(path.join(t.dir, 'logs'), { recursive: true, force: true });
     fetchMock = vi.fn(async () => respond(200));
     vi.stubGlobal('fetch', fetchMock);
@@ -91,7 +92,7 @@ describe('notify', () => {
     });
 
     it('leaves the server out without a server name', async () => {
-        db().prepare("UPDATE settings SET value = '' WHERE key = 'serverName'").run();
+        db().prepare("UPDATE settings SET value = '' WHERE name = 'serverName'").run();
         addLink(NOTIFIARR, ['health']);
         await notify('health', HEALTH);
         expect(request().body).toEqual(HEALTH);
@@ -107,7 +108,7 @@ describe('notify', () => {
             parse_mode: 'MarkdownV2',
             disable_web_page_preview: true,
         });
-        db().prepare('DELETE FROM notification_links').run();
+        db().prepare('DELETE FROM notification_link').run();
         addLink(MATTERMOST, ['added']);
         await notify('added', { event: 'state', added: [{ container: 'web' }] });
         expect(request(1).body).toEqual({

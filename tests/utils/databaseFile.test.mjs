@@ -1,0 +1,335 @@
+// How the database gets to where a full Dockwatch imports it from, and in what form.
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createRequire } from 'module';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+
+const require = createRequire(import.meta.url);
+const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
+const V1 = require('../../utils/migrations/001_initial_schema.js');
+const V2 = require('../../utils/migrations/002_upstream_schema.js');
+
+let dir;
+let getDb;
+let warn;
+const legacy = () => path.join(dir, 'dockwatch.db');
+const target = () => path.join(dir, 'database', 'dockwatch.db');
+const files = () => fs.readdirSync(path.join(dir, 'database')).sort();
+const rows = (db, table) => db.prepare(`SELECT * FROM ${table}`).all();
+const settingsOf = (db) => Object.fromEntries(rows(db, 'settings').map((r) => [r.name, r.value]));
+const warnings = () => warn.mock.calls.flat().join('\n');
+
+function open(dbPath) {
+    getDb?._close();
+    process.env.CONFIG_PATH = dir;
+    if (dbPath) process.env.DB_PATH = dbPath;
+    else delete process.env.DB_PATH;
+    for (const name of ['database', 'databaseFile', 'fileStore']) delete require.cache[require.resolve(`../../utils/${name}.js`)];
+    getDb = require('../../utils/database.js');
+    return getDb();
+}
+
+/** A database as dockwatch-agent 2.0.0 left it. Returned open, so its data is still in the -wal file. */
+function writeV2(file, sql = '') {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = new Database(file);
+    db.pragma('journal_mode = WAL');
+    db.exec("CREATE TABLE migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, applied_at TEXT DEFAULT (datetime('now')))");
+    for (const step of [V1, V2]) {
+        step.up(db);
+        db.prepare('INSERT INTO migrations (name) VALUES (?)').run(step.name);
+    }
+    db.exec(`
+        INSERT INTO containers (id, hash, updates, frequency, minAge, containerGui) VALUES (3, '${md5('web')}', 1, '30 4 * * 1', 5, 'http://gui'),
+            (7, '${md5('db')}', 0, '', 0, NULL);
+        INSERT INTO groups_ (id, hash, name) VALUES (2, '${md5('media')}', 'media');
+        INSERT INTO group_container_links (group_id, container_id) VALUES (2, 7);
+        INSERT INTO notification_links (id, name, platform, platform_parameters, trigger_ids) VALUES (4, 'chat', 3, '{"url":"http://x"}', '[1,12]');
+        INSERT INTO servers (id, name, url, apikey) VALUES (5, 'other', 'http://o', 'k');
+        UPDATE settings SET value = '20 1 * * *' WHERE key = 'updatesFrequency';
+        ${sql}`);
+    return db;
+}
+
+/** A database as upstream left it at `migration`, before it moved to MySQL. */
+function writeUpstream(file, migration = '022') {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = new Database(file);
+    const late = migration >= '017';
+    db.exec(`
+        CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, value TEXT NOT NULL);
+        CREATE TABLE container_settings (id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, updates INTEGER NOT NULL, frequency TEXT NOT NULL,
+            restartUnhealthy INTEGER NOT NULL, disableNotifications INTEGER NOT NULL, shutdownDelay INTEGER NOT NULL, shutdownDelaySeconds INTEGER NOT NULL,
+            ${late ? 'minAge' : 'minage'} INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE container_groups (id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
+        CREATE TABLE container_group_link (id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, container_id INTEGER NOT NULL);
+        CREATE TABLE notification_platform (id INTEGER PRIMARY KEY, platform TEXT NOT NULL UNIQUE, parameters TEXT NOT NULL);
+        CREATE TABLE notification_trigger (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT NOT NULL, description TEXT NOT NULL, event TEXT NOT NULL);
+        CREATE TABLE notification_link (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, platform_id INTEGER NOT NULL, platform_parameters TEXT NOT NULL, trigger_ids TEXT NOT NULL);
+        CREATE TABLE servers (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, apikey TEXT NOT NULL);
+        INSERT INTO settings (name, value) VALUES ('serverName', 'fromUpstream'), ('trivyScanHour', '4'), ('migration', '${migration}');
+        INSERT INTO container_settings VALUES (9, '${md5('old')}', 2, '0 3 * * *', 1, 0, 0, 0, 6);
+        INSERT INTO container_groups VALUES (1, 'g', 'Group');
+        INSERT INTO container_group_link (group_id, container_id) VALUES (1, 9), (1, 9), (1, 99);
+        INSERT INTO notification_platform VALUES (1, 'Notifiarr', '{}'), (2, 'Telegram', '');
+        INSERT INTO notification_trigger VALUES (1, 'updated', 'Updated', 'd', 'updates');
+        INSERT INTO notification_link VALUES (1, 'mine', 1, '{"apikey":"x"}', '[1]');
+        INSERT INTO servers VALUES (1, 'Dockwatch', 'http://localhost', 'upstream-key');`);
+    return db;
+}
+
+beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dwf-'));
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.DOCKWATCH_API_KEY = 'agent-key';
+});
+afterEach(() => {
+    getDb?._close();
+    getDb = null;
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Names and types as upstream's SQLite migrations 001 to 022 leave them
+const UPSTREAM_COLUMNS = {
+    settings: 'id INTEGER, name TEXT, value TEXT',
+    container_settings: 'id INTEGER, hash TEXT, updates INTEGER, frequency TEXT, restartUnhealthy INTEGER, disableNotifications INTEGER, shutdownDelay INTEGER, '
+        + 'shutdownDelaySeconds INTEGER, minAge INTEGER, autoRestart INTEGER, autoRestartFrequency TEXT, containerGui TEXT, lastUpdateCronTime INTEGER',
+    container_groups: 'id INTEGER, hash TEXT, name TEXT',
+    container_group_link: 'id INTEGER, group_id INTEGER, container_id INTEGER',
+    notification_platform: 'id INTEGER, platform TEXT, parameters TEXT',
+    notification_trigger: 'id INTEGER, name TEXT, label TEXT, description TEXT, event TEXT',
+    notification_link: 'id INTEGER, name TEXT, platform_id INTEGER, platform_parameters TEXT, trigger_ids TEXT',
+    servers: 'id INTEGER, name TEXT, url TEXT, apikey TEXT',
+};
+
+const expectV2Data = (db) => {
+    expect(rows(db, 'container_settings')).toEqual([
+        expect.objectContaining({ id: 3, hash: md5('web'), updates: 1, frequency: '30 4 * * 1', minAge: 5, containerGui: 'http://gui' }),
+        expect.objectContaining({ id: 7, hash: md5('db'), updates: 0, frequency: '', containerGui: null }),
+    ]);
+    expect(rows(db, 'container_groups')).toEqual([{ id: 2, hash: md5('media'), name: 'media' }]);
+    expect(rows(db, 'container_group_link')).toEqual([{ id: 1, group_id: 2, container_id: 7 }]);
+    expect(rows(db, 'notification_link')).toEqual([{ id: 4, name: 'chat', platform_id: 3, platform_parameters: '{"url":"http://x"}', trigger_ids: '[1,12]' }]);
+    expect(rows(db, 'servers').map((s) => [s.id, s.name, s.apikey])).toEqual([[1, 'Dockwatch', 'agent-key'], [5, 'other', 'k']]);
+    expect(settingsOf(db)).toMatchObject({ updatesFrequency: '20 1 * * *', migration: '022' });
+};
+
+describe('a new database', () => {
+    it("is where upstream looks for it, with its importer's tables and last SQLite migration", () => {
+        const db = open();
+        expect(files()).toEqual(['dockwatch.db']);
+        for (const [table, columns] of Object.entries(UPSTREAM_COLUMNS)) {
+            expect(db.pragma(`table_info(${table})`).map((c) => `${c.name} ${c.type}`).join(', ')).toBe(columns);
+        }
+        expect(settingsOf(db).migration).toBe('022');
+        expect(rows(db, 'notification_trigger').map((t) => t.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        // Everything is in the one file
+        expect(db.pragma('journal_mode', { simple: true })).toBe('delete');
+        expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('is not replaced on the next start', () => {
+        open().prepare("UPDATE settings SET value = 'x' WHERE name = 'serverName'").run();
+        expect(settingsOf(open()).serverName).toBe('x');
+        expect(files()).toEqual(['dockwatch.db']);
+    });
+});
+
+describe('a 2.0 database', () => {
+    it('is moved with everything in it, also what is only in its -wal file, and the old one is kept', () => {
+        const old = writeV2(legacy());
+        expect(fs.statSync(`${legacy()}-wal`).size).toBeGreaterThan(0);
+        // As after a killed container: no checkpoint
+        const copies = path.join(dir, 'killed');
+        fs.mkdirSync(copies);
+        for (const end of ['', '-wal']) fs.copyFileSync(`${legacy()}${end}`, path.join(copies, `dockwatch.db${end}`));
+        old.close();
+        fs.rmSync(legacy());
+        for (const end of ['', '-wal']) fs.renameSync(path.join(copies, `dockwatch.db${end}`), `${legacy()}${end}`);
+
+        expectV2Data(open());
+        expect(files()).toEqual(['dockwatch.db']);
+        const kept = new Database(legacy(), { readonly: true });
+        expect(rows(kept, 'containers')).toHaveLength(2);
+        kept.close();
+    });
+
+    it('is moved when DB_PATH still has the value of the old image', () => {
+        writeV2(legacy()).close();
+        expectV2Data(open(legacy()));
+        expect(files()).toEqual(['dockwatch.db']);
+    });
+
+    it('is moved when the new path is given in another form', () => {
+        writeV2(legacy()).close();
+        expectV2Data(open(path.relative(process.cwd(), target())));
+        expect(files()).toEqual(['dockwatch.db']);
+    });
+
+    it('is not read again afterwards', () => {
+        writeV2(legacy()).close();
+        open().prepare('DELETE FROM container_settings').run();
+        expect(rows(open(), 'container_settings')).toEqual([]);
+    });
+
+    it('is upgraded in place at a DB_PATH of its own, and a copy is kept', () => {
+        const file = path.join(dir, 'elsewhere', 'my.db');
+        writeV2(file).close();
+        expectV2Data(open(file));
+        const names = fs.readdirSync(path.dirname(file)).sort();
+        expect(names).toEqual(['my.db', expect.stringMatching(/^my\.db\.replaced-\d{14}$/)]);
+        const kept = new Database(path.join(path.dirname(file), names[1]), { readonly: true });
+        expect(rows(kept, 'containers')).toHaveLength(2);
+        kept.close();
+        expect(fs.existsSync(path.join(dir, 'database'))).toBe(false);
+    });
+});
+
+describe('an interrupted move', () => {
+    const interruptAt = (method, match) => {
+        const real = fs[method];
+        const spy = vi.spyOn(fs, method).mockImplementation((...args) => {
+            if (match(...args.map(String))) throw new Error('interrupted');
+            return real(...args);
+        });
+        return () => spy.mockRestore();
+    };
+
+    it('starts over', () => {
+        writeV2(legacy()).close();
+        const restore = interruptAt('renameSync', (from, to) => to === target());
+        expect(() => open()).toThrow('interrupted');
+        restore();
+        expect(fs.existsSync(target())).toBe(false);
+        // As a kill would leave it
+        fs.writeFileSync(`${target()}.new`, 'half');
+        fs.writeFileSync(`${target()}.new-journal`, 'half');
+        expectV2Data(open());
+        expect(files()).toEqual(['dockwatch.db']);
+    });
+
+    it('never leaves an in place upgrade without its database', () => {
+        writeV2(target()).close();
+        const restore = interruptAt('renameSync', (from, to) => to === target());
+        expect(() => open()).toThrow('interrupted');
+        restore();
+        expect(fs.existsSync(target())).toBe(true);
+        expectV2Data(open());
+    });
+
+    it('does not put a copy in place that has fewer rows', () => {
+        const { compare } = require('../../utils/databaseFile.js');
+        expect(() => compare({ a: 2 }, { a: 1 })).toThrow('a: 1 of 2 rows');
+        expect(() => compare({ a: 2 }, { a: 2, b: 1 })).not.toThrow();
+    });
+});
+
+describe('does not start empty', () => {
+    it.each([
+        ['a file that is no database', () => fs.writeFileSync(legacy(), 'x'.repeat(5000)), /not a database/],
+        ['a database without tables', () => new Database(legacy()).exec('CREATE TABLE a (x); DROP TABLE a').close(), /holds no tables/],
+        ['an empty file', () => fs.writeFileSync(legacy(), ''), /holds no tables/],
+        ['a -wal file without its database', () => fs.writeFileSync(`${legacy()}-wal`, 'x'), /without/],
+        ['another program\'s database', () => new Database(legacy()).exec('CREATE TABLE a (x)').close(), /not a Dockwatch database/],
+    ])('from %s', (_, write, message) => {
+        write();
+        expect(() => open()).toThrow(message);
+        expect(fs.existsSync(target())).toBe(false);
+        // Nor on the next start
+        expect(() => open()).toThrow(message);
+    });
+
+    it('when the database in place has no tables', () => {
+        fs.mkdirSync(path.dirname(target()));
+        fs.writeFileSync(target(), '');
+        expect(() => open()).toThrow(/holds no tables/);
+    });
+});
+
+describe('a database upstream left there', () => {
+    it('is taken over with its settings, and a copy is kept', () => {
+        writeUpstream(target()).close();
+        const db = open();
+        expect(rows(db, 'container_settings')).toEqual([expect.objectContaining({ id: 9, hash: md5('old'), restartUnhealthy: 1, minAge: 6, autoRestart: 0, autoRestartFrequency: '0 2 * * *' })]);
+        // One link was there twice, one had no container
+        expect(rows(db, 'container_group_link')).toEqual([{ id: 1, group_id: 1, container_id: 9 }]);
+        expect(settingsOf(db)).toMatchObject({ serverName: 'fromUpstream', backupTime: '03:00', migration: '022' });
+        expect(rows(db, 'notification_platform').map((p) => p.platform)).toEqual(['Notifiarr', 'Telegram', 'Mattermost']);
+        expect(rows(db, 'notification_platform')[1].parameters).toContain('botToken');
+        expect(rows(db, 'notification_trigger').map((r) => r.name)).toContain('backup');
+        expect(rows(db, 'notification_link')[0]).toMatchObject({ name: 'mine', platform_id: 1 });
+        expect(rows(db, 'servers')[0]).toMatchObject({ id: 1, apikey: 'agent-key' });
+        const kept = files().find((name) => name.startsWith('dockwatch.db.replaced-'));
+        const copy = new Database(path.join(dir, 'database', kept), { readonly: true });
+        expect(rows(copy, 'servers')[0].apikey).toBe('upstream-key');
+        copy.close();
+        expect(warnings()).toContain(kept);
+    });
+
+    it('is taken over from an older migration too', () => {
+        writeUpstream(target(), '016').close();
+        const db = open();
+        expect(rows(db, 'container_settings')[0].minAge).toBe(6);
+        expect(settingsOf(db)).toMatchObject({ migration: '022', securityScanHour: '4' });
+    });
+
+    it("gives way to the agent's own 2.0 database, but is kept", () => {
+        writeUpstream(target()).close();
+        writeV2(legacy()).close();
+        expectV2Data(open());
+        const kept = files().filter((name) => name !== 'dockwatch.db');
+        expect(kept).toEqual([expect.stringMatching(/^dockwatch\.db\.replaced-\d{14}$/)]);
+        const copy = new Database(path.join(dir, 'database', kept[0]), { readonly: true });
+        expect(settingsOf(copy).serverName).toBe('fromUpstream');
+        copy.close();
+        expect(warnings()).toContain(kept[0]);
+        // And that was once
+        open();
+        expect(files()).toHaveLength(2);
+    });
+});
+
+it('warns when a full Dockwatch has run on the volume', () => {
+    fs.mkdirSync(path.join(dir, 'database', 'mysql'), { recursive: true });
+    open();
+    expect(warnings()).toMatch(/WARNING.*full Dockwatch.*are not read/);
+});
+
+describe('data upstream would refuse', () => {
+    const long = '1,2,3,4,5,6,7,8,9,10,11,12 4 * * *';
+    const violate = `
+        INSERT INTO containers (id, hash, updates, frequency) VALUES (20, 'long', 1, '${long}'), (21, 'spaces', 1, '0   4   *   *                  1-5');
+        INSERT INTO containers (id, hash, shutdownDelaySeconds, updates, minAge) VALUES (22, 'numbers', 99999, NULL, 'soon');
+        INSERT INTO groups_ (id, hash, name) VALUES (30, '${md5('media')}', 'media'), (31, '${md5('media')}', 'renamed');
+        INSERT INTO notification_links (id, name, platform, platform_parameters, trigger_ids) VALUES (40, 'chat', 3, '{}', '[]'), (41, 'Chat', 3, '{}', '[]'), (42, 'chat (2)', 3, '{}', '[]');
+        INSERT INTO servers (id, name, url, apikey) VALUES (50, 'other', 'http://p', 'k'), (51, '${'n'.repeat(200)}', 'http://q', 'k');
+        UPDATE settings SET value = '${long}' WHERE key = 'updatesFrequency';
+        UPDATE settings SET value = NULL WHERE key = 'websocketUrl';`;
+
+    it('is changed to what it accepts, keeps every row, and is named in the log', () => {
+        writeV2(legacy(), violate).close();
+        const db = open();
+        const byId = (table) => Object.fromEntries(rows(db, table).map((r) => [r.id, r]));
+        const containers = byId('container_settings');
+        // Checked only, not updated at a time nobody chose
+        expect(containers[20]).toMatchObject({ frequency: '0 2 * * *', updates: 2 });
+        expect(containers[21]).toMatchObject({ frequency: '0 4 * * 1-5', updates: 1 });
+        expect(containers[22]).toMatchObject({ shutdownDelaySeconds: 32767, updates: 0, minAge: 0 });
+        expect(Object.values(byId('container_groups')).map((g) => [g.id, g.name, g.hash])).toEqual([
+            [2, 'media', md5('media')], [30, 'media (2)', md5('media (2)')], [31, 'renamed', md5('renamed')]]);
+        expect(Object.values(byId('notification_link')).map((l) => l.name)).toEqual(['chat', 'chat (3)', 'Chat (4)', 'chat (2)']);
+        expect(Object.values(byId('servers')).map((s) => s.name)).toEqual(['Dockwatch', 'other', 'other (2)', 'n'.repeat(150)]);
+        expect(settingsOf(db)).toMatchObject({ updatesFrequency: '0 2 * * *', websocketUrl: '' });
+        expect(warnings()).toContain(long);
+        expect(warnings()).toContain('chat (3)');
+
+        warn.mockClear();
+        open();
+        expect(warn).not.toHaveBeenCalled();
+    });
+});

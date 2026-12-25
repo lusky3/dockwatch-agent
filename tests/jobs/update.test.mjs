@@ -71,10 +71,10 @@ describe('replaceContainer', () => {
     it('honours the shutdown delay', async () => {
         web();
         const hash = crypto.createHash('md5').update('web').digest('hex');
-        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, 200)').run(hash);
+        t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, 200)').run(hash);
         await replace('web');
         expect(host.changes()[1]).toEqual(['container', 'stop', '-t', '200', 'web']);
-        t.getDb().prepare('DELETE FROM containers').run();
+        t.getDb().prepare('DELETE FROM container_settings').run();
     });
 
     it('leaves a stopped container stopped', async () => {
@@ -732,7 +732,7 @@ describe('a container sharing the process or IPC namespace', () => {
 describe('a dependent whose tag now means another image', () => {
     const settings = (fields) => {
         const row = { hash: crypto.createHash('md5').update('dep').digest('hex'), updates: 1, minAge: 0, ...fields };
-        t.getDb().prepare('INSERT INTO containers (hash, updates, minAge) VALUES (@hash, @updates, @minAge)').run(row);
+        t.getDb().prepare('INSERT INTO container_settings (hash, updates, minAge) VALUES (@hash, @updates, @minAge)').run(row);
     };
     beforeEach(() => {
         withDependents();
@@ -740,7 +740,7 @@ describe('a dependent whose tag now means another image', () => {
         host.image(sha('4'), { Created: new Date(Date.now() - 5 * 86_400_000).toISOString() });
         host.tags['dep:1'] = sha('4');
     });
-    afterEach(() => t.getDb().prepare('DELETE FROM containers').run());
+    afterEach(() => t.getDb().prepare('DELETE FROM container_settings').run());
 
     const expectHeld = async () => {
         expect(await update.updateBlocker('web')).toContain('dep:1');

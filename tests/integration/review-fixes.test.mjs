@@ -87,9 +87,9 @@ describe('input handling', () => {
     });
 
     it.each([[3000000, '3600'], [45.5, '45']])('bounds a shutdown delay of %s', async (seconds, expected) => {
-        t.getDb().prepare('DELETE FROM containers').run();
+        t.getDb().prepare('DELETE FROM container_settings').run();
         const hash = require('node:crypto').createHash('md5').update('web').digest('hex');
-        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(hash, seconds);
+        t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(hash, seconds);
         await t.post('/api/docker/container/stop', { name: 'web' });
         expect(t.args()).toEqual([['container', 'stop', '-t', expected, 'web']]);
         expect(t.calls[0].opts.timeout).toBeLessThanOrEqual(3630 * 1000);
@@ -142,8 +142,8 @@ describe('a failed migration', () => {
     it('is retried instead of leaving an unmigrated database in use', () => {
         const file = `${t.dir}/broken.db`;
         const db = new Database(file);
-        // Blocks 002, which renames notification_links to this
-        db.exec('CREATE TABLE legacy_notification_links (x)');
+        // Blocks 002, which renames notification_link to this
+        db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE containers (id INTEGER PRIMARY KEY, hash TEXT, updates, frequency, restartUnhealthy, disableNotifications, shutdownDelay, shutdownDelaySeconds); CREATE TABLE legacy_notification_links (x)');
         db.close();
         const previous = process.env.DB_PATH;
         process.env.DB_PATH = file;

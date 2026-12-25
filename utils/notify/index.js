@@ -14,10 +14,10 @@ function log(name, message) {
     }
 }
 
-const allLinks = () => getDb().prepare('SELECT id, platform, platform_parameters, trigger_ids FROM notification_links ORDER BY id').all();
+const allLinks = () => getDb().prepare('SELECT id, platform_id AS platform, platform_parameters, trigger_ids FROM notification_link ORDER BY id').all();
 
 function subscribers(trigger) {
-    const id = getDb().prepare('SELECT id FROM notification_triggers WHERE name = ?').get(trigger)?.id;
+    const id = getDb().prepare('SELECT id FROM notification_trigger WHERE name = ?').get(trigger)?.id;
     if (id === undefined) return [];
     return allLinks().filter((link) => {
         try {

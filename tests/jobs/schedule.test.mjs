@@ -13,7 +13,7 @@ const { isDue, tick, runJob, start, JOBS, SCHEDULES } = require('../../utils/sch
 const { getSettings, getContainerRows, getContainerRow } = require('../../utils/settings.js');
 
 const at = (hour, minute, second = 0) => new Date(2026, 0, 5, hour, minute, second);
-const setSetting = (key, value) => t.getDb().prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
+const setSetting = (key, value) => t.getDb().prepare('INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)').run(key, value);
 const job = (name, extra = {}) => ({ name, due: () => true, disabledKey: null, run: vi.fn(async () => {}), ...extra });
 const deferred = () => {
     let resolve;
@@ -334,12 +334,12 @@ describe('settings', () => {
 
     it('reads the settings as strings by key', () => {
         setSetting('serverName', 'box');
-        setSetting('empty', null);
+        setSetting('empty', '');
         expect(getSettings()).toMatchObject({ serverName: 'box', stateCronTime: expect.any(String), empty: '' });
     });
 
     it('reads container rows, one by name', () => {
-        t.getDb().prepare('INSERT INTO containers (hash, updates) VALUES (?, ?)').run(md5('web'), 2);
+        t.getDb().prepare('INSERT INTO container_settings (hash, updates) VALUES (?, ?)').run(md5('web'), 2);
         expect(getContainerRows()).toHaveLength(1);
         expect(getContainerRow('web')).toMatchObject({ hash: md5('web'), updates: 2 });
         expect(getContainerRow('other')).toBeUndefined();

@@ -9,6 +9,7 @@ const dispatch = require('./middleware/dispatch');
 const params = require('./middleware/params');
 const redactUrl = require('./utils/redactUrl');
 const getDb = require('./utils/database');
+const { upgradeFiles } = require('./utils/fileStore');
 const schedule = require('./utils/schedule');
 const { recover } = require('./jobs/update');
 const { logSummary } = require('./utils/summary');
@@ -132,6 +133,7 @@ app.use('/api', (error, req, res, next) => {
 // Migrate before serving, so that a failure stops the start and is seen
 if (require.main === module) {
     getDb();
+    upgradeFiles();
     if (!process.env.DOCKWATCH_API_KEY || process.env.DOCKWATCH_API_KEY === 'dockwatch') {
         console.warn('WARNING: DOCKWATCH_API_KEY is the public default. Set your own key.');
     }

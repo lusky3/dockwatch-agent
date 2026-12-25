@@ -38,15 +38,31 @@ it('runs as an automatic backup when the scheduler starts it', async () => {
 });
 
 it('writes a database that opens and holds the settings, and the stored files', async () => {
-    t.getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('serverName', 'box')").run();
+    t.getDb().prepare("INSERT OR REPLACE INTO settings (name, value) VALUES ('serverName', 'box')").run();
     t.fileStore.writeJsonFile('state', [{ Names: 'web' }]);
     t.fileStore.writeJsonFile('pull', { a: 1 });
     await backup();
-    expect(fs.readdirSync(runDir).sort()).toEqual(['dockwatch.db', 'pull.json', 'state.json']);
+    t.fileStore.writeJsonFile('dependency', { vpn: {} });
+    await backup('manual');
+    expect(fs.readdirSync(path.join(day, '030007_manual')).filter((name) => !name.endsWith('.sql')).sort())
+        .toEqual(['dependencies.json', 'dockwatch.db', 'pull.json', 'state.json']);
     const copy = new Database(path.join(runDir, 'dockwatch.db'), { readonly: true });
-    expect(copy.prepare("SELECT value FROM settings WHERE key = 'serverName'").get().value).toBe('box');
+    expect(copy.prepare("SELECT value FROM settings WHERE name = 'serverName'").get().value).toBe('box');
     copy.close();
     expect(JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'))).toEqual([{ Names: 'web' }]);
+});
+
+it('writes the tables as .sql files for the Restore of a full Dockwatch', async () => {
+    t.getDb().prepare("UPDATE settings SET value = 'box2' WHERE name = 'serverName'").run();
+    // Upstream's column would not take this. It must not cost the backup.
+    t.getDb().prepare("INSERT INTO container_settings (hash, updates, frequency) VALUES ('h', 1, '1,2,3,4,5,6,7,8,9,10,11 4 * * *')").run();
+    await backup();
+    t.getDb().prepare('DELETE FROM container_settings').run();
+    const sql = fs.readdirSync(runDir).filter((name) => name.endsWith('.sql'));
+    expect(sql).toHaveLength(12);
+    expect(fs.readFileSync(path.join(runDir, 'settings.sql'), 'utf8')).toContain("'serverName','box2'");
+    expect(fs.readFileSync(path.join(runDir, 'container_settings.sql'), 'utf8')).toContain("'h','2','0 2 * * *'");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('container h'));
 });
 
 it('keeps the backup readable by the owner only', async () => {

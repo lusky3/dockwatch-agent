@@ -9,14 +9,14 @@ const { activitySummary, logSummary } = require('../../utils/summary.js');
 const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 const row = (name, fields) => {
     const columns = Object.keys(fields);
-    t.getDb().prepare(`INSERT INTO containers (hash, ${columns.join(', ')}) VALUES (?, ${columns.map(() => '?').join(', ')})`)
+    t.getDb().prepare(`INSERT INTO container_settings (hash, ${columns.join(', ')}) VALUES (?, ${columns.map(() => '?').join(', ')})`)
         .run(md5(name), ...Object.values(fields));
 };
-const setting = (key, value) => t.getDb().prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
+const setting = (key, value) => t.getDb().prepare('INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)').run(key, value);
 
 beforeEach(() => {
     t.reset();
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     for (const key of ['autoPruneImages', 'autoPruneVolumes', 'autoPruneNetworks']) setting(key, '');
     for (const key of ['taskPullsDisabled', 'taskPruneDisabled']) setting(key, '0');
     setting('updates', '2');

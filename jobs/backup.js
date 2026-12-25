@@ -1,10 +1,14 @@
 // Port of upstream's runBackup(): copies the database and the stored files to
-// backups/YYYYMMDD/HHmmss_<type>, readable by the owner only.
+// backups/YYYYMMDD/HHmmss_<type>, readable by the owner only. The database is
+// there twice: as the agent's own file, and as the .sql files that Restore in a
+// full Dockwatch takes.
+const Database = require('better-sqlite3');
 const fs = require('node:fs');
 const path = require('node:path');
 const getDb = require('../utils/database');
 const { byteConversion } = require('../utils/containerStats');
-const { CONFIG_DIR, FILES } = require('../utils/fileStore');
+const { CONFIG_DIR, FILES, fileName } = require('../utils/fileStore');
+const { dumpTables } = require('../utils/upstreamDump');
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -30,12 +34,24 @@ function ownerOnlyDir(dir) {
     fs.chmodSync(dir, DIR_MODE);
 }
 
+/** Writes the .sql files, from the copy so that both have the same contents. */
+function writeSql(copy, dir, log) {
+    const db = new Database(copy, { readonly: true, fileMustExist: true });
+    try {
+        for (const [table, sql] of Object.entries(dumpTables(db, log))) fs.writeFileSync(path.join(dir, `${table}.sql`), sql);
+    } finally {
+        db.close();
+    }
+}
+
 /** Writes the backup into `dir` and returns its size in bytes. */
-async function copyInto(dir) {
-    await getDb().backup(path.join(dir, 'dockwatch.db'));
-    for (const name of FILES) {
-        const source = path.join(CONFIG_DIR, `${name}.json`);
-        if (fs.existsSync(source)) fs.copyFileSync(source, path.join(dir, `${name}.json`));
+async function copyInto(dir, log) {
+    const copy = path.join(dir, 'dockwatch.db');
+    await getDb().backup(copy);
+    writeSql(copy, dir, log);
+    for (const name of FILES.map(fileName)) {
+        const source = path.join(CONFIG_DIR, name);
+        if (fs.existsSync(source)) fs.copyFileSync(source, path.join(dir, name));
     }
     let size = 0;
     for (const name of fs.readdirSync(dir)) {
@@ -54,12 +70,12 @@ function freeName(dateDir, name) {
 }
 
 /** Built under a name nothing counts as a backup, and renamed once complete. */
-async function write(dateDir, name) {
+async function write(dateDir, name, log) {
     ownerOnlyDir(path.dirname(dateDir));
     ownerOnlyDir(dateDir);
     const partial = fs.mkdtempSync(path.join(dateDir, '.partial-'));
     try {
-        const size = await copyInto(partial);
+        const size = await copyInto(partial, log);
         const used = freeName(dateDir, name);
         fs.renameSync(partial, path.join(dateDir, used));
         return { size, used };
@@ -81,7 +97,7 @@ async function run({ now, log, manual }, type = manual ? 'manual' : 'automatic')
             log('an automatic backup already exists for today');
             return { notifications: [] };
         }
-        const written = await write(dateDir, name);
+        const written = await write(dateDir, name, log);
         size = written.size;
         log(`result=success path=backups/${date}/${written.used}`);
     } catch (error) {

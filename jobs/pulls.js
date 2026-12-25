@@ -157,7 +157,7 @@ async function listNames() {
 }
 
 function markSeen(rows, now) {
-    const update = getDb().prepare('UPDATE containers SET lastUpdateCronTime = ? WHERE id = ?');
+    const update = getDb().prepare('UPDATE container_settings SET lastUpdateCronTime = ? WHERE id = ?');
     getDb().transaction(() => {
         for (const row of rows) update.run(Math.floor(now.getTime() / 1000), row.id);
     })();

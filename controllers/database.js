@@ -2,7 +2,11 @@ const crypto = require('node:crypto');
 const getDb = require('../utils/database');
 const { truthy } = require('../middleware/params');
 const { appendLog } = require('../utils/logger');
+const { MIGRATION } = require('../utils/upstreamDump');
+const { check, checkSetting, sameName, invalid } = require('../utils/limits');
 
+// Values upstream could not store are refused (utils/limits.js), so that a full
+// Dockwatch can take the database over.
 // Result shapes follow upstream's api/database/endpoints.php: lists are objects
 // keyed by id, except groups and links.
 
@@ -11,8 +15,6 @@ const CONTAINER_COLUMNS = [
     'minAge', 'autoRestart', 'autoRestartFrequency', 'lastUpdateCronTime', 'containerGui',
 ];
 const NULLABLE_COLUMNS = ['containerGui'];
-
-const httpError = (status, message) => Object.assign(new Error(message), { status });
 
 /** Wraps a handler that returns the result; thrown errors keep their status. */
 const handle = (fn) => (req, res) => {
@@ -27,7 +29,7 @@ const handle = (fn) => (req, res) => {
 
 const need = (params, key) => {
     const value = params[key];
-    if (value === undefined || value === null || value === '') throw httpError(400, `Missing ${key} parameter`);
+    if (value === undefined || value === null || value === '') throw invalid(`Missing ${key} parameter`);
     return value;
 };
 
@@ -39,15 +41,18 @@ const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
 // --- Container settings ---
 
-const containers = () => byId(all('SELECT * FROM containers'));
-const containerByHash = (hash) => one('SELECT * FROM containers WHERE hash = ?', hash);
-const settings = () => Object.fromEntries(all('SELECT * FROM settings').map((r) => [r.key, r.value]));
+const containers = () => byId(all('SELECT * FROM container_settings'));
+const containerByHash = (hash) => one('SELECT * FROM container_settings WHERE hash = ?', hash);
+// What the database holds is 022, where upstream's import goes on from. A primary
+// compares with its own newest one.
+const settings = () => ({ ...Object.fromEntries(all('SELECT * FROM settings').map((r) => [r.name, r.value])), migration: MIGRATION });
 
 /** The known columns present in params, as SQLite values. Names never come from the request. */
 function containerFields(params) {
     return CONTAINER_COLUMNS
         .map((column) => [column, typeof params[column] === 'boolean' ? Number(params[column]) : params[column]])
-        .filter(([column, value]) => (value === null ? NULLABLE_COLUMNS.includes(column) : ['string', 'number'].includes(typeof value)));
+        .filter(([column, value]) => (value === null ? NULLABLE_COLUMNS.includes(column) : ['string', 'number'].includes(typeof value)))
+        .map(([column, value]) => [column, check('container_settings', column, value)]);
 }
 
 function addContainer(params) {
@@ -56,10 +61,10 @@ function addContainer(params) {
         updates: current.updates || 3,
         frequency: current.updatesFrequency || '0 0 * * *',
         ...Object.fromEntries(containerFields(params)),
-        hash: String(need(params, 'hash')),
+        hash: check('container_settings', 'hash', need(params, 'hash')),
     };
     const columns = Object.keys(fields);
-    exec(`INSERT OR IGNORE INTO containers (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, ...Object.values(fields));
+    exec(`INSERT OR IGNORE INTO container_settings (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, ...Object.values(fields));
 }
 
 const postContainerAdd = handle((params) => { addContainer(params); });
@@ -68,13 +73,13 @@ const postContainerUpdate = handle((params) => {
     const hash = String(need(params, 'hash'));
     const fields = containerFields(params);
     if (fields.length) {
-        exec(`UPDATE containers SET ${fields.map(([column]) => `${column} = ?`).join(', ')} WHERE hash = ?`,
+        exec(`UPDATE container_settings SET ${fields.map(([column]) => `${column} = ?`).join(', ')} WHERE hash = ?`,
             ...fields.map(([, value]) => value), hash);
     }
     return ''; // upstream returns the SQL error string
 });
 
-const postContainerDelete = handle((params) => { exec('DELETE FROM containers WHERE hash = ?', String(need(params, 'hash'))); });
+const postContainerDelete = handle((params) => { exec('DELETE FROM container_settings WHERE hash = ?', String(need(params, 'hash'))); });
 
 const getContainerByHash = handle((params) => {
     const hash = String(need(params, 'hash'));
@@ -86,47 +91,50 @@ const getContainers = handle(containers);
 
 // --- Groups ---
 
-const groupByHash = (hash) => one('SELECT id, hash, name FROM groups_ WHERE hash = ?', hash) || [];
+const groupByHash = (hash) => one('SELECT id, hash, name FROM container_groups WHERE hash = ?', hash) || [];
 
 const postGroupAdd = handle((params) => {
-    const name = String(need(params, 'name'));
-    return Number(exec('INSERT INTO groups_ (hash, name) VALUES (?, ?)', md5(name), name).lastInsertRowid);
+    const name = check('container_groups', 'name', need(params, 'name'));
+    const hash = md5(name);
+    // Also one that had this name before it was renamed: the hash stays
+    if (one('SELECT 1 FROM container_groups WHERE hash = ?', hash)) throw invalid('A group was already added with this name');
+    return Number(exec('INSERT INTO container_groups (hash, name) VALUES (?, ?)', hash, name).lastInsertRowid);
 });
 
 // Links go with the group through the foreign key
-const postGroupDelete = handle((params) => { exec('DELETE FROM groups_ WHERE id = ?', need(params, 'id')); });
+const postGroupDelete = handle((params) => { exec('DELETE FROM container_groups WHERE id = ?', need(params, 'id')); });
 
 const postGroupContainerUpdate = handle((params) => {
-    exec('UPDATE groups_ SET name = ? WHERE id = ?', String(need(params, 'name')), need(params, 'id'));
+    exec('UPDATE container_groups SET name = ? WHERE id = ?', check('container_groups', 'name', need(params, 'name')), need(params, 'id'));
 });
 
 const getGroupByHash = handle((params) => groupByHash(String(need(params, 'hash'))));
 
-const getGroups = handle(() => all('SELECT id, hash, name FROM groups_'));
+const getGroups = handle(() => all('SELECT id, hash, name FROM container_groups'));
 
 // --- Group/Container links ---
 
 const postGroupContainerLinkAdd = handle((params) => {
-    exec('INSERT OR IGNORE INTO group_container_links (group_id, container_id) VALUES (?, ?)',
+    exec('INSERT OR IGNORE INTO container_group_link (group_id, container_id) VALUES (?, ?)',
         need(params, 'groupId'), need(params, 'containerId'));
 });
 
 const postGroupContainerLinkRemove = handle((params) => {
-    exec('DELETE FROM group_container_links WHERE group_id = ? AND container_id = ?',
+    exec('DELETE FROM container_group_link WHERE group_id = ? AND container_id = ?',
         need(params, 'groupId'), need(params, 'containerId'));
 });
 
 const getGroupContainerLinks = handle((params) => all(
-    'SELECT c.* FROM containers c JOIN group_container_links l ON c.id = l.container_id WHERE l.group_id = ?',
+    'SELECT c.* FROM container_settings c JOIN container_group_link l ON c.id = l.container_id WHERE l.group_id = ?',
     need(params, 'group')));
 
-const getGroupLinks = handle(() => all('SELECT * FROM group_container_links'));
+const getGroupLinks = handle(() => all('SELECT * FROM container_group_link'));
 
 // --- Notifications ---
 
-const links = () => byId(all('SELECT id, name, platform, platform_parameters, trigger_ids FROM notification_links'));
+const links = () => byId(all('SELECT id, name, platform_id AS platform, platform_parameters, trigger_ids FROM notification_link'));
 
-const triggerId = (name) => one('SELECT id FROM notification_triggers WHERE name = ? COLLATE NOCASE', name)?.id;
+const triggerId = (name) => one('SELECT id FROM notification_trigger WHERE name = ? COLLATE NOCASE', name)?.id;
 
 function usesTrigger(link, id) {
     try {
@@ -136,35 +144,43 @@ function usesTrigger(link, id) {
     }
 }
 
-const getNotificationPlatforms = handle(() => byId(all('SELECT * FROM notification_platforms')));
+const getNotificationPlatforms = handle(() => byId(all('SELECT * FROM notification_platform')));
 
-const getNotificationTriggers = handle(() => byId(all('SELECT * FROM notification_triggers')));
+const getNotificationTriggers = handle(() => byId(all('SELECT * FROM notification_trigger')));
 
 const getNotificationTriggerEnabled = handle((params) => {
     const id = triggerId(String(need(params, 'trigger')));
     return Object.values(links()).some((link) => usesTrigger(link, id));
 });
 
+/** `name` for the row `id` of a table where names are unique, or for a new one. */
+function uniqueName(table, name, id) {
+    const text = check(table, 'name', name);
+    if (all(`SELECT id, name FROM ${table}`).some((row) => row.id !== id && sameName(row.name, text))) throw invalid(`The name '${text}' is already in use`);
+    return text;
+}
+
 const json = (value, fallback) => (value === undefined ? fallback : JSON.stringify(value));
 
 const postNotificationLinkAdd = handle((params) => {
-    exec('INSERT INTO notification_links (name, platform, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)',
-        String(params.senderName ?? ''), Number(need(params, 'platformId')),
+    exec('INSERT INTO notification_link (name, platform_id, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)',
+        uniqueName('notification_link', params.senderName ?? ''), check('notification_link', 'platform_id', need(params, 'platformId')),
         json(params.platformParameters, '{}'), json(params.triggerIds, '[]'));
     return links();
 });
 
 const postNotificationLinkDelete = handle((params) => {
-    exec('DELETE FROM notification_links WHERE id = ?', need(params, 'linkId'));
+    exec('DELETE FROM notification_link WHERE id = ?', need(params, 'linkId'));
     return links();
 });
 
 const postNotificationLinkUpdate = handle((params) => {
-    exec(`UPDATE notification_links SET platform = COALESCE(?, platform), name = COALESCE(?, name), platform_parameters = COALESCE(?, platform_parameters),
+    const id = Number(need(params, 'linkId'));
+    exec(`UPDATE notification_link SET platform_id = COALESCE(?, platform_id), name = COALESCE(?, name), platform_parameters = COALESCE(?, platform_parameters),
         trigger_ids = COALESCE(?, trigger_ids) WHERE id = ?`,
-    params.platformId ? Number(params.platformId) : null,
-    params.senderName === undefined ? null : String(params.senderName),
-    json(params.platformParameters, null), json(params.triggerIds, null), need(params, 'linkId'));
+    params.platformId ? check('notification_link', 'platform_id', params.platformId) : null,
+    params.senderName === undefined ? null : uniqueName('notification_link', params.senderName, id),
+    json(params.platformParameters, null), json(params.triggerIds, null), id);
     return links();
 });
 
@@ -186,16 +202,17 @@ const getMigrations = handle(() => all('SELECT * FROM migrations'));
 const servers = () => byId(all('SELECT id, name, url, apikey FROM servers'));
 
 function saveServer(id, server) {
-    const text = (key) => (typeof server[key] === 'string' ? server[key] : null);
+    const text = (key) => (typeof server[key] === 'string' ? check('servers', key, server[key]) : null);
     if (truthy(server.remove)) {
         // Server 1 is this agent
         if (id !== 1) exec('DELETE FROM servers WHERE id = ?', id);
     } else if (id === 0) {
-        exec('INSERT INTO servers (name, url, apikey) VALUES (?, ?, ?)', text('name') ?? '', text('url') ?? '', text('apikey') ?? '');
-    } else {
+        exec('INSERT INTO servers (name, url, apikey) VALUES (?, ?, ?)', uniqueName('servers', text('name') ?? ''), text('url') ?? '', text('apikey') ?? '');
+    } else if (one('SELECT 1 FROM servers WHERE id = ?', id)) {
+        const name = text('name');
         // The key of server 1 comes from DOCKWATCH_API_KEY
         exec('UPDATE servers SET name = COALESCE(?, name), url = COALESCE(?, url), apikey = COALESCE(?, apikey) WHERE id = ?',
-            text('name'), text('url'), id === 1 ? null : text('apikey'), id);
+            name === null ? null : uniqueName('servers', name, id), text('url'), id === 1 ? null : text('apikey'), id);
     }
 }
 
@@ -204,11 +221,12 @@ const getServers = handle(servers);
 // serverList is keyed by id, with 0 for a new server. Others are left alone.
 const postServers = handle((params) => {
     const list = need(params, 'serverList');
-    if (typeof list !== 'object') throw httpError(400, 'Invalid serverList parameter');
+    if (typeof list !== 'object') throw invalid('Invalid serverList parameter');
     getDb().transaction(() => {
-        for (const [key, server] of Object.entries(list)) {
-            if (/^\d+$/.test(key) && server && typeof server === 'object') saveServer(Number(key), server);
-        }
+        const entries = Object.entries(list).filter(([key, server]) => /^\d+$/.test(key) && server && typeof server === 'object');
+        // Removed ones first, as another may take over the name
+        const removed = ([, server]) => truthy(server.remove);
+        for (const [key, server] of [...entries.filter(removed), ...entries.filter((entry) => !removed(entry))]) saveServer(Number(key), server);
     })();
     return servers();
 });
@@ -217,7 +235,7 @@ const postServers = handle((params) => {
 
 const getUsers = handle(() => []);
 
-const postUsers = handle(() => { throw httpError(400, 'Users are not supported by dockwatch-agent'); });
+const postUsers = handle(() => { throw invalid('Users are not supported by dockwatch-agent'); });
 
 // --- Settings ---
 
@@ -241,9 +259,12 @@ function reportUnsupported(entries) {
 }
 
 function saveSettings(entries) {
-    const upsert = getDb().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    const upsert = getDb().prepare('INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value');
     getDb().transaction(() => {
-        for (const [key, value] of entries) upsert.run(key, settingValue(value));
+        for (const [key, value] of entries) {
+            // Which one the database is on is not for a primary to say
+            if (key !== 'migration') upsert.run(key, checkSetting(key, settingValue(value)));
+        }
     })();
     reportUnsupported(entries);
     return settings();
@@ -253,13 +274,13 @@ const getSettings = handle(settings);
 
 const postSettings = handle((params) => {
     const newSettings = need(params, 'newSettings');
-    if (typeof newSettings !== 'object') throw httpError(400, 'Invalid newSettings parameter');
+    if (typeof newSettings !== 'object') throw invalid('Invalid newSettings parameter');
     return saveSettings(Object.entries(newSettings));
 });
 
 const postSetting = handle((params) => {
     const setting = String(need(params, 'setting'));
-    if (params.value === undefined) throw httpError(400, 'Missing value parameter');
+    if (params.value === undefined) throw invalid('Missing value parameter');
     return saveSettings([[setting, params.value]]);
 });
 

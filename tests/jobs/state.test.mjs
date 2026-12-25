@@ -26,13 +26,13 @@ const log = vi.fn();
 const job = (settings = {}) => run({ now: new Date(), settings: { ...getSettings(), ...settings }, log });
 const stateFile = () => path.join(t.dir, 'state.json');
 const previous = (...containers) => t.fileStore.writeJsonFile('state', containers.map((c) => ({ Names: c.name, State: c.State })));
-const addRow = (name, fields = {}) => t.getDb().prepare('INSERT INTO containers (hash, updates, disableNotifications) VALUES (?, ?, ?)')
+const addRow = (name, fields = {}) => t.getDb().prepare('INSERT INTO container_settings (hash, updates, disableNotifications) VALUES (?, ?, ?)')
     .run(md5(name), fields.updates ?? 1, fields.disableNotifications ?? 0);
 
 beforeEach(() => {
     t.reset();
     log.mockClear();
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     fs.rmSync(stateFile(), { force: true });
 });
 

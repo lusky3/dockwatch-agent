@@ -217,11 +217,11 @@ describe('restartWithDependencies', () => {
 
     it('honours the shutdown delay', async () => {
         const hash = require('node:crypto').createHash('md5').update('plain').digest('hex');
-        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, 200)').run(hash);
+        t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, 200)').run(hash);
         t.docker(host(...VPN));
         await actions.restartWithDependencies('plain');
         expect(t.args().at(-1)).toEqual(['container', 'restart', '-t', '200', 'plain']);
-        t.getDb().prepare('DELETE FROM containers').run();
+        t.getDb().prepare('DELETE FROM container_settings').run();
     });
 
     it('waits for the steps already queued for the container', async () => {

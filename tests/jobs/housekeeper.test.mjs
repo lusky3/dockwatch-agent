@@ -26,7 +26,7 @@ const remove = (name) => fs.rmSync(path.join(t.dir, name), { recursive: true, fo
 beforeEach(() => {
     t.reset();
     log.mockClear();
-    t.getDb().exec('DELETE FROM containers; DELETE FROM groups_; DELETE FROM settings WHERE key = \'usageMetricsRetention\'');
+    t.getDb().exec('DELETE FROM container_settings; DELETE FROM container_groups; DELETE FROM settings WHERE name = \'usageMetricsRetention\'');
     for (const name of ['state.json', 'metrics.json', 'logs', 'backups']) remove(name);
 });
 
@@ -36,15 +36,15 @@ it('is registered with the scheduler by index.js', () => {
 
 describe('container row cleanup', () => {
     const addRow = (name, daysAgo, now = midnight) => t.getDb()
-        .prepare('INSERT INTO containers (hash, lastUpdateCronTime) VALUES (?, ?)')
+        .prepare('INSERT INTO container_settings (hash, lastUpdateCronTime) VALUES (?, ?)')
         .run(md5(name), daysAgo === null ? 0 : Math.floor((now.getTime() - daysAgo * DAY) / 1000)).lastInsertRowid;
     const present = (...names) => t.fileStore.writeJsonFile('state', names.map((Names) => ({ Names })));
     const running = (...names) => t.docker((args) => (args[0] === 'ps' ? { stdout: names.map((name) => `${name}\n`).join('') } : {}));
     beforeEach(() => running('web'));
-    const links = () => t.getDb().prepare('SELECT container_id FROM group_container_links').all().map((l) => l.container_id);
+    const links = () => t.getDb().prepare('SELECT container_id FROM container_group_link').all().map((l) => l.container_id);
     const link = (containerId) => {
-        const group = t.getDb().prepare("INSERT INTO groups_ (name) VALUES ('g')").run().lastInsertRowid;
-        t.getDb().prepare('INSERT INTO group_container_links (group_id, container_id) VALUES (?, ?)').run(group, containerId);
+        const group = t.getDb().prepare("INSERT INTO container_groups (hash, name) VALUES (hex(randomblob(16)), 'g')").run().lastInsertRowid;
+        t.getDb().prepare('INSERT INTO container_group_link (group_id, container_id) VALUES (?, ?)').run(group, containerId);
     };
 
     it('removes a row unseen for 15 days and its group links at midnight', async () => {
@@ -128,7 +128,7 @@ describe('usage metrics', () => {
             netIO: [entry(600, 500), entry(0, 1500)],
         } });
         expect(t.args()).toEqual([]);
-        t.getDb().prepare("INSERT INTO settings (key, value) VALUES ('usageMetricsRetention', '1')").run();
+        t.getDb().prepare("INSERT INTO settings (name, value) VALUES ('usageMetricsRetention', '1')").run();
         expect(getUsageMetrics().netIO).toBe('+1000 B over last day');
     });
 

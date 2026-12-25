@@ -22,7 +22,7 @@ const reported = new Set();
  * someone has to choose that.
  */
 function addRows(names, known, settings, log) {
-    const insert = getDb().prepare('INSERT OR IGNORE INTO containers (hash, updates, frequency) VALUES (?, ?, ?)');
+    const insert = getDb().prepare('INSERT OR IGNORE INTO container_settings (hash, updates, frequency) VALUES (?, ?, ?)');
     for (const name of names) {
         if (known.has(name) && Number(settings.updates) === 1) {
             if (!getContainerRow(name) && !reported.has(name)) {

@@ -54,7 +54,7 @@ async function removeGoneContainers({ now, log }) {
     if (!live.size) return;
 
     // Group links go with the row
-    const remove = getDb().prepare('DELETE FROM containers WHERE id = ?');
+    const remove = getDb().prepare('DELETE FROM container_settings WHERE id = ?');
     for (const { id, hash } of unseen) {
         if (live.has(hash)) continue;
         remove.run(id);

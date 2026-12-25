@@ -5,7 +5,7 @@ let fetchMock;
 let linkId;
 
 beforeAll(() => {
-    linkId = Number(t.getDb().prepare('INSERT INTO notification_links (name, platform, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)')
+    linkId = Number(t.getDb().prepare('INSERT INTO notification_link (name, platform_id, platform_parameters, trigger_ids) VALUES (?, ?, ?, ?)')
         .run('n', 1, JSON.stringify({ apikey: 'k' }), '[]').lastInsertRowid);
 });
 beforeEach(() => {

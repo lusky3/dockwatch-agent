@@ -33,7 +33,7 @@ let asked;
 
 const addRow = (name, fields = {}) => {
     const row = { hash: md5(name), updates: 1, frequency: '0 2 * * *', minAge: 0, autoRestart: 0, autoRestartFrequency: '0 2 * * *', disableNotifications: 0, ...fields };
-    t.getDb().prepare(`INSERT INTO containers (${Object.keys(row)}) VALUES (${Object.keys(row).map((k) => `@${k}`)})`).run(row);
+    t.getDb().prepare(`INSERT INTO container_settings (${Object.keys(row)}) VALUES (${Object.keys(row).map((k) => `@${k}`)})`).run(row);
 };
 /** A container with an update waiting at the registry. */
 function outdated(name, { image = `${name}:1`, char = 'a', imageId = OLD, ...fields } = {}, row = {}) {
@@ -53,7 +53,7 @@ beforeEach(() => {
     fs.rmSync(JOURNAL, { force: true });
     t.fileStore.writeJsonFile('dependency', {});
     t.fileStore.writeJsonFile('pull', {});
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     update._setDelay(1);
     pulls._reset();
     require('../../utils/containerActions.js')._setRetryDelay(1);
@@ -284,7 +284,7 @@ describe('an automatic update that is only reported', () => {
         outdated('web');
         host.after = (args) => {
             if (args[0] !== 'ps' || !asked.length) return;
-            for (const [key, value] of Object.entries(change)) t.getDb().prepare(`UPDATE containers SET ${key} = ?`).run(value);
+            for (const [key, value] of Object.entries(change)) t.getDb().prepare(`UPDATE container_settings SET ${key} = ?`).run(value);
         };
         expect((await run()).notifications).toHaveLength(reports ? 1 : 0);
         expect(host.changes()).toEqual([]);

@@ -40,7 +40,7 @@ const MAX_GRACE_SECONDS = 3600;
  *   given up on, a stop still goes on in the daemon
  */
 function stopCommand(name, inspect) {
-    const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM containers WHERE hash = ?').get(md5(name));
+    const row = getDb().prepare('SELECT shutdownDelay, shutdownDelaySeconds FROM container_settings WHERE hash = ?').get(md5(name));
     const args = ['container', 'stop'];
     let timeoutMs = ACTION_TIMEOUT_MS;
     if (truthy(row?.shutdownDelay)) {

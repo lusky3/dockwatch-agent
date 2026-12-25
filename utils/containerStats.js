@@ -54,7 +54,7 @@ function updateStatus(name, pulls) {
     const hash = md5(name);
     const pull = pulls?.[hash];
     if (!pull) return [];
-    const settings = getDb().prepare('SELECT updates FROM containers WHERE hash = ?').get(hash);
+    const settings = getDb().prepare('SELECT updates FROM container_settings WHERE hash = ?').get(hash);
     let status = pull.regctlDigest === pull.imageDigest ? 'Up to date' : 'Outdated';
     if (settings && Number(settings.updates) === 0) status = 'Ignored';
     return { pull: status, lastPull: dateTime(pull.checked) };
@@ -156,7 +156,7 @@ const PERIODS = { 1: 'day', 2: 'week' };
 
 /** null unless the primary has switched usage metrics on for this agent. */
 function getUsageMetrics() {
-    const retention = Number(getDb().prepare("SELECT value FROM settings WHERE key = 'usageMetricsRetention'").get()?.value || 0);
+    const retention = Number(getDb().prepare("SELECT value FROM settings WHERE name = 'usageMetricsRetention'").get()?.value || 0);
     if (!retention) return null;
 
     const history = readJsonFile('metrics')?.history || {};

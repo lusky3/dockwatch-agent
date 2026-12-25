@@ -10,7 +10,7 @@ const ok = (stdout) => () => ({ stdout });
 
 beforeEach(() => {
     t.reset();
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     t.fileStore.writeJsonFile('dependency', {});
 });
 
@@ -180,7 +180,7 @@ describe('container actions', () => {
     });
 
     it.each([[30, '30'], [2, '120']])('stop waits when shutdownDelay is on (%i s)', async (seconds, expected) => {
-        t.getDb().prepare('INSERT INTO containers (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(md5('web'), seconds);
+        t.getDb().prepare('INSERT INTO container_settings (hash, shutdownDelay, shutdownDelaySeconds) VALUES (?, 1, ?)').run(md5('web'), seconds);
         await t.post('/api/docker/container/stop', { name: 'web' });
         expect(t.args()).toEqual([['container', 'stop', '-t', expected, 'web']]);
         expect(t.calls[0].opts.timeout).toBeGreaterThanOrEqual(150 * 1000);

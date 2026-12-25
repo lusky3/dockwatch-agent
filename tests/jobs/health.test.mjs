@@ -26,7 +26,7 @@ let chars;
 
 const addRow = (name, fields = {}) => {
     const row = { hash: md5(name), restartUnhealthy: 1, disableNotifications: 0, ...fields };
-    t.getDb().prepare(`INSERT INTO containers (${Object.keys(row)}) VALUES (${Object.keys(row).map((k) => `@${k}`)})`).run(row);
+    t.getDb().prepare(`INSERT INTO container_settings (${Object.keys(row)}) VALUES (${Object.keys(row).map((k) => `@${k}`)})`).run(row);
 };
 const setHealth = (name, Status) => { host.find(name).State.Health = Status && { Status }; };
 /** A container with a row, unhealthy unless `status` says otherwise. */
@@ -46,7 +46,7 @@ beforeEach(() => {
     chars = [...'123456789'];
     t.fileStore.writeJsonFile('dependency', {});
     fs.rmSync(healthFile(), { force: true });
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     actions._setRetryDelay(1);
     host = fakeHost(t);
 });
@@ -91,7 +91,7 @@ describe('an unhealthy container', () => {
 
     it('is only reported without a settings row', async () => {
         add('web');
-        t.getDb().prepare('DELETE FROM containers').run();
+        t.getDb().prepare('DELETE FROM container_settings').run();
         expect(await job()).toEqual({ notifications: [alert('web', 0)] });
         expect(restarts()).toEqual([]);
     });

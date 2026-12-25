@@ -13,14 +13,14 @@ const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
 const result = async (url) => (await t.get(url)).body.response.result;
 const task = async (name) => (await t.post('/api/server/task/run', { task: name })).body.response.result;
 const unavailable = () => ({ code: 1, stderr: 'Cannot connect to the Docker daemon' });
-const setting = (value) => t.getDb().prepare("UPDATE settings SET value = ? WHERE key = 'usageMetricsRetention'").run(value);
+const setting = (value) => t.getDb().prepare("UPDATE settings SET value = ? WHERE name = 'usageMetricsRetention'").run(value);
 
 beforeEach(() => {
     t.reset();
     clearCache();
     t.docker(world());
     for (const name of ['state', 'stats', 'pull', 'metrics']) fs.rmSync(path.join(t.dir, `${name}.json`), { force: true });
-    t.getDb().prepare('DELETE FROM containers').run();
+    t.getDb().prepare('DELETE FROM container_settings').run();
     setting('0');
 });
 
@@ -66,7 +66,7 @@ describe('stored files', () => {
 
 describe('stats', () => {
     beforeEach(() => {
-        t.getDb().prepare('INSERT INTO containers (hash, updates) VALUES (?, 1)').run(md5('web'));
+        t.getDb().prepare('INSERT INTO container_settings (hash, updates) VALUES (?, 1)').run(md5('web'));
         t.fileStore.writeJsonFile('pull', { [md5('web')]: { regctlDigest: 'x', imageDigest: 'y', checked: 1767225600 } });
     });
 
@@ -86,9 +86,9 @@ describe('stats', () => {
     });
 
     it('reports ignored and up to date images', async () => {
-        t.getDb().prepare('UPDATE containers SET updates = 0').run();
+        t.getDb().prepare('UPDATE container_settings SET updates = 0').run();
         expect((await t.get('/api/stats/containers')).body.response[0].dockwatch.pull).toBe('Ignored');
-        t.getDb().prepare('UPDATE containers SET updates = 2').run();
+        t.getDb().prepare('UPDATE container_settings SET updates = 2').run();
         t.fileStore.writeJsonFile('pull', { [md5('web')]: { regctlDigest: 'x', imageDigest: 'x', checked: 1 } });
         expect((await t.get('/api/stats/containers')).body.response[0].dockwatch.pull).toBe('Up to date');
     });

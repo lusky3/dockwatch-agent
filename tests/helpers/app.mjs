@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 
 export function loadApp() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dwa-'));
-    process.env.DB_PATH = path.join(dir, 'dockwatch.db');
+    process.env.DB_PATH = path.join(dir, 'database', 'dockwatch.db');
     process.env.CONFIG_PATH = dir;
     process.env.LOG_PATH = path.join(dir, 'logs');
 
