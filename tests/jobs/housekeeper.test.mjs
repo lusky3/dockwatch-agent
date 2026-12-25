@@ -68,6 +68,15 @@ describe('container row cleanup', () => {
         expect(getContainerRow('gone')).toBeDefined();
     });
 
+    // The state leaves out what has this suffix, so its row is never marked as seen
+    it('keeps the row of a container whose own name ends like that of one set aside', async () => {
+        present('web');
+        running('web', 'gone-dwa-old');
+        addRow('gone-dwa-old', 15);
+        await job({ now: midnight });
+        expect(getContainerRow('gone-dwa-old')).toBeDefined();
+    });
+
     it.each([['cannot say', { code: 1, stdout: 'web\n', stderr: 'Cannot connect' }], ['lists none', { stdout: '' }]])('removes nothing when Docker %s', async (_, answer) => {
         present('web');
         t.docker(() => answer);
@@ -284,6 +293,13 @@ describe('backup retention', () => {
         backups(...nine);
         await job({ backupKeep });
         expect(left()).toEqual(nine.slice(2));
+    });
+
+    it('knows the order of more than nine from the same second', async () => {
+        const same = ['20260101/030000_manual', ...Array.from({ length: 11 }, (_, i) => `20260101/030000_manual-${i + 2}`)];
+        backups(...same, '20251231/235959_manual-99');
+        await job({ backupKeep: '3' });
+        expect(left()).toEqual(same.slice(-3).sort());
     });
 
     it('leaves what is not a backup run alone', async () => {

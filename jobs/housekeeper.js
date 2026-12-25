@@ -35,8 +35,8 @@ function storedContainers() {
 /** The names of the containers here now. Rejects if Docker cannot be asked. */
 async function liveNames() {
     const names = (await runStrict(['ps', '--all', '--format', '{{.Names}}'])).split(/[\n,]/).filter(Boolean);
-    // One set aside by an update is still there under its real name
-    return names.map((name) => (name.endsWith(SUFFIX) ? name.slice(0, -SUFFIX.length) : name));
+    // One set aside by an update is still there under its real name. Another may be called that by its owner.
+    return names.flatMap((name) => (name.endsWith(SUFFIX) ? [name, name.slice(0, -SUFFIX.length)] : [name]));
 }
 
 /** Just after midnight, drops the rows of containers gone for two weeks. */
@@ -97,13 +97,15 @@ const directories = (dir, pattern) => (fs.existsSync(dir)
     ? fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && pattern.test(e.name)).map((e) => e.name)
     : []);
 
-/** Keeps the newest runs of backups/YYYYMMDD/HHmmss_<type>. */
+// The names sort by age, with -10 after -9 for those from the same second
+const byAge = new Intl.Collator('en', { numeric: true }).compare;
+
+/** Keeps the newest runs of backups/YYYYMMDD/HHmmss_<type>, some with a number after that. */
 function removeOldBackups({ settings, log }) {
     const root = path.join(CONFIG_DIR, 'backups');
     const dates = directories(root, /^\d{8}$/);
     const runs = dates.flatMap((date) => directories(path.join(root, date), /^\d{6}_/).map((name) => `${date}/${name}`));
-    // The names sort by age
-    for (const run of runs.sort().reverse().slice(whole(settings.backupKeep, 1, DEFAULT_BACKUP_KEEP))) {
+    for (const run of runs.sort(byAge).reverse().slice(whole(settings.backupKeep, 1, DEFAULT_BACKUP_KEEP))) {
         fs.rmSync(path.join(root, run), { recursive: true, force: true });
         log(`removed backup ${run}`);
     }
