@@ -117,12 +117,24 @@ The primary waits `remoteServerTimeout` seconds (20 by default) for each call, t
 
 Read [the warning above](#scheduled-jobs) first: saved settings and scheduled commands start to act, in UTC unless `TZ` is set (a manual installation uses the host's time zone).
 
-The database moves from `/config/dockwatch.db` to `/config/database/dockwatch.db` on the first start, into the tables a full Dockwatch can import. The old file is kept as it was, for going back to 2.0. Version 2.1 does not read it again. If the move cannot be completed the agent stops with the reason and changes nothing; it never starts with an empty database instead. A database at a `DB_PATH` of your own is upgraded where it is, and a copy is kept next to it as `<name>.replaced-<time>`.
+The database moves from `/config/dockwatch.db` to `/config/database/dockwatch.db` on the first start, into the tables a full Dockwatch can import. If 2.0 kept it elsewhere because of another `CONFIG_PATH`, it is found there too. The old file is kept as it was, for going back to 2.0. If the move cannot be completed the agent stops with the reason and changes nothing.
+
+A database at a `DB_PATH` of your own is upgraded where it is, and a copy is kept next to it as `<name>.replaced-<time>`. If only the file is mounted, not its directory, the copy is inside the container and is deleted with it, so make your own first.
+
+To go back to 2.0, stop the agent and start the old version. It finds its own database, without what was changed since the upgrade. With a `DB_PATH` of your own, put the copy back before you start it:
+
+```bash
+cd /path/to/the/database
+mv my.db my.db.from-2.1
+cp -p my.db.replaced-<time> my.db
+```
+
+If you then upgrade once more, the upgrade starts over from a `DB_PATH` of your own. At the usual place the agent goes on with the database it made the first time, does not read what 2.0 changed meanwhile, and warns of this at each start. To use the changes of 2.0, stop the agent, rename `/config/database/dockwatch.db`, and start it. To keep the newer settings, rename `/config/dockwatch.db`.
 
 Values that Dockwatch's own database cannot hold are changed on the way, and each change is in the agent's log as `[database]`:
 
 - A schedule for updates longer than 25 characters, or for restarts longer than 100, becomes `0 2 * * *`. The container is then only checked for updates, or no longer restarted. Set a shorter schedule.
-- Senders, servers or groups with the same name get a number, as in `name (2)`. Upper and lower case and accents make no difference.
+- Senders, servers or groups with the same name get a number, as in `name (2)`. Upper and lower case and accents make no difference, and all emoji count as the same one.
 - Names that are too long are cut, and numbers that are out of range become the nearest one that fits.
 
 Saving such a value through the API is now refused with code 400.

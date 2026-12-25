@@ -22,13 +22,16 @@ const rows = (db, table) => db.prepare(`SELECT * FROM ${table}`).all();
 const settingsOf = (db) => Object.fromEntries(rows(db, 'settings').map((r) => [r.name, r.value]));
 const warnings = () => warn.mock.calls.flat().join('\n');
 
-function open(dbPath) {
+const REPO = path.dirname(require.resolve('../../package.json'));
+
+/** @param {string} [root]  where the program is, if not here */
+function open(dbPath, root = REPO) {
     getDb?._close();
     process.env.CONFIG_PATH = dir;
     if (dbPath) process.env.DB_PATH = dbPath;
     else delete process.env.DB_PATH;
-    for (const name of ['database', 'databaseFile', 'fileStore']) delete require.cache[require.resolve(`../../utils/${name}.js`)];
-    getDb = require('../../utils/database.js');
+    for (const name of ['database', 'databaseFile', 'fileStore']) delete require.cache[path.join(root, 'utils', `${name}.js`)];
+    getDb = require(path.join(root, 'utils', 'database.js'));
     return getDb();
 }
 
@@ -232,9 +235,6 @@ describe('an interrupted move', () => {
 describe('does not start empty', () => {
     it.each([
         ['a file that is no database', () => fs.writeFileSync(legacy(), 'x'.repeat(5000)), /not a database/],
-        ['a database without tables', () => new Database(legacy()).exec('CREATE TABLE a (x); DROP TABLE a').close(), /holds no tables/],
-        ['an empty file', () => fs.writeFileSync(legacy(), ''), /holds no tables/],
-        ['a -wal file without its database', () => fs.writeFileSync(`${legacy()}-wal`, 'x'), /without/],
         ['another program\'s database', () => new Database(legacy()).exec('CREATE TABLE a (x)').close(), /not a Dockwatch database/],
     ])('from %s', (_, write, message) => {
         write();
@@ -244,10 +244,205 @@ describe('does not start empty', () => {
         expect(() => open()).toThrow(message);
     });
 
-    it('when the database in place has no tables', () => {
+    it('from a -wal file without its database, where the database has to be', () => {
         fs.mkdirSync(path.dirname(target()));
-        fs.writeFileSync(target(), '');
-        expect(() => open()).toThrow(/holds no tables/);
+        fs.writeFileSync(`${target()}-wal`, 'x');
+        expect(() => open()).toThrow(/without/);
+    });
+});
+
+const noTables = (file) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    new Database(file).exec('CREATE TABLE a (x); DROP TABLE a').close();
+};
+const emptyFile = (file) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '');
+};
+
+describe('a database without tables', () => {
+    it.each([['the old one', noTables, legacy], ['an empty old file', emptyFile, legacy], ['the one in place', noTables, target], ['an empty file in place', emptyFile, target]])('counts as none, and is named: %s', (_, write, at) => {
+        write(at());
+        expect(settingsOf(open()).migration).toBe('022');
+        expect(warnings()).toContain(`${at()} holds no tables`);
+        expect(files()).toEqual(['dockwatch.db']);
+    });
+
+    it('in place gives way to an old one', () => {
+        noTables(target());
+        writeV2(legacy()).close();
+        expectV2Data(open());
+    });
+});
+
+it('a -wal file that a deleted old database left does not stop the start', () => {
+    fs.writeFileSync(`${legacy()}-wal`, 'x');
+    expect(settingsOf(open()).migration).toBe('022');
+    expect(warnings()).toContain(`${legacy()}-wal`);
+});
+
+describe('an old database where 2.0 had it with other paths', () => {
+    // A program elsewhere, as its own directory counts
+    const install = () => {
+        const root = path.join(dir, 'app');
+        fs.cpSync(path.join(REPO, 'utils'), path.join(root, 'utils'), { recursive: true });
+        fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(root, 'node_modules'));
+        return root;
+    };
+
+    it('is found in the directory of the program, where 2.0 kept it whatever CONFIG_PATH was', () => {
+        const root = install();
+        writeV2(path.join(root, 'config', 'dockwatch.db')).close();
+        expectV2Data(open(undefined, root));
+        expect(files()).toEqual(['dockwatch.db']);
+    });
+
+    it('counts before another old one, which is named', () => {
+        const root = install();
+        writeV2(path.join(root, 'config', 'dockwatch.db')).close();
+        writeV2(legacy(), "UPDATE settings SET value = 'other' WHERE key = 'serverName'").close();
+        const db = open(undefined, root);
+        expect(settingsOf(db).serverName).not.toBe('other');
+        expect(warnings()).toContain(legacy());
+    });
+
+    it('is found above the directory of DB_PATH, where the image of 2.0 kept it', () => {
+        const file = path.join(dir, 'image', 'database', 'dockwatch.db');
+        writeV2(path.join(dir, 'image', 'dockwatch.db')).close();
+        expectV2Data(open(file));
+        expect(fs.existsSync(file)).toBe(true);
+    });
+
+    it('is found when DB_PATH is a new one', () => {
+        writeV2(legacy()).close();
+        expectV2Data(open(path.join(dir, 'elsewhere', 'my.db')));
+    });
+});
+
+describe('an old database that was used again after the move', () => {
+    const setTime = (file, seconds) => fs.utimesSync(file, seconds, seconds);
+    const later = () => Date.now() / 1000 + 3600;
+
+    it.each(['', '-wal'])('is named at each start, with what to do, and not read (%s)', (end) => {
+        writeV2(legacy()).close();
+        open().prepare("UPDATE settings SET value = 'mine' WHERE name = 'serverName'").run();
+        open();
+        expect(warnings()).toBe('');
+        if (end) fs.writeFileSync(legacy() + end, 'x');
+        setTime(legacy() + end, later());
+        for (let start = 0; start < 2; start += 1) {
+            warn.mockClear();
+            expect(settingsOf(open()).serverName).toBe('mine');
+            expect(warnings()).toMatch(/was changed or copied after/);
+            expect(warnings()).toContain(legacy());
+            expect(warnings()).toContain(target());
+        }
+    });
+});
+
+describe('who can read it', () => {
+    const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8);
+
+    it('is nobody else, if it is new', () => {
+        open();
+        expect(mode(target())).toBe('600');
+    });
+
+    it.each([0o600, 0o640])('is who could read the old one (%o)', (bits) => {
+        writeV2(legacy()).close();
+        fs.chmodSync(legacy(), bits);
+        writeUpstream(target()).close();
+        fs.chmodSync(target(), 0o600);
+        open();
+        expect(mode(target())).toBe(bits.toString(8));
+        expect(mode(path.join(dir, 'database', files().find((name) => name.includes('.replaced-'))))).toBe('600');
+    });
+});
+
+describe('a DB_PATH that is a link', () => {
+    it('stays one, and what it leads to is upgraded', () => {
+        const file = path.join(dir, 'disk', 'real.db');
+        const link = path.join(dir, 'link.db');
+        writeV2(file).close();
+        fs.symlinkSync(file, link);
+        expectV2Data(open(link));
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+        expect(fs.readdirSync(path.dirname(file)).sort()).toEqual(['real.db', expect.stringContaining('real.db.replaced-')]);
+        expectV2Data(open(link));
+    });
+
+    it('may lead to a file that is not there yet', () => {
+        fs.mkdirSync(path.join(dir, 'disk'));
+        const link = path.join(dir, 'link.db');
+        fs.symlinkSync('disk/real.db', link);
+        open(link);
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+        expect(fs.existsSync(path.join(dir, 'disk', 'real.db'))).toBe(true);
+    });
+
+    it('is not taken for an old database if it leads to the one in place', () => {
+        open();
+        fs.symlinkSync(target(), legacy());
+        open().prepare("UPDATE settings SET value = 'mine' WHERE name = 'serverName'").run();
+        expect(settingsOf(open()).serverName).toBe('mine');
+        expect(warnings()).toBe('');
+    });
+});
+
+describe('a database that is mounted as a single file', () => {
+    // Nothing can be renamed onto a mount
+    const mount = (file, code = 'EBUSY') => {
+        const { renameSync, readFileSync } = fs;
+        vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+            if (to === file) throw Object.assign(new Error(`${code}: rename`), { code });
+            return renameSync(from, to);
+        });
+        vi.spyOn(fs, 'readFileSync').mockImplementation((name, ...rest) => (name === '/proc/self/mountinfo'
+            ? `1 2 0:1 / / rw - ext4 a rw\n3 1 0:1 /x ${file.replaceAll(' ', String.raw`\040`)} rw - ext4 a rw\n` : readFileSync(name, ...rest)));
+    };
+    const copies = (file) => fs.readdirSync(path.dirname(file)).filter((name) => name !== path.basename(file));
+
+    it.each(['EBUSY', 'EXDEV'])('is upgraded in the file itself, once (%s)', (code) => {
+        const file = path.join(dir, 'single', 'my.db');
+        writeV2(file).close();
+        const { ino } = fs.statSync(file);
+        mount(file, code);
+        expectV2Data(open(file));
+        expectV2Data(open(file));
+        expect(fs.statSync(file).ino).toBe(ino);
+        expect(copies(file)).toEqual([expect.stringMatching(/^my\.db\.replaced-\d{14}$/)]);
+    });
+
+    it('is filled if it is empty', () => {
+        const file = path.join(dir, 'single', 'my.db');
+        emptyFile(file);
+        mount(file);
+        expect(rows(open(file), 'notification_trigger')).toHaveLength(12);
+        expect(copies(file)).toEqual([]);
+    });
+
+    it('stays in use at the old path, as only that file outlives the container', () => {
+        const at = path.join(dir, 'a b');
+        fs.mkdirSync(at);
+        dir = at;
+        writeV2(legacy()).close();
+        mount(legacy());
+        expectV2Data(open(legacy()));
+        expect(fs.existsSync(target())).toBe(false);
+        expect(warnings()).toMatch(/single file/);
+        expectV2Data(open());
+    });
+
+    it('leaves no copy per start if it cannot be upgraded', () => {
+        const file = path.join(dir, 'single', 'my.db');
+        writeV2(file).close();
+        const { renameSync } = fs;
+        vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+            if (to === file) throw Object.assign(new Error('EPERM: rename'), { code: 'EPERM' });
+            return renameSync(from, to);
+        });
+        for (let start = 0; start < 2; start += 1) expect(() => open(file)).toThrow('EPERM');
+        expect(copies(file)).toEqual([]);
     });
 });
 
