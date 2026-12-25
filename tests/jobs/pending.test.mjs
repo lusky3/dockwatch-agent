@@ -269,6 +269,75 @@ describe.each(STOPS)('%s without an answer to the stop', (way, begin) => {
     });
 });
 
+describe('a restart whose stop comes right before an update of the container', () => {
+    const replaced = async () => {
+        down('web');
+        expect((await update.replaceContainer('web', { log })).status).toBe('updated');
+        expect(host.state()).toEqual({ web: false });
+        expect(host.find('web').Id).not.toBe(id('a'));
+        t.calls.length = 0;
+    };
+
+    it.each(STOPS)('is reported once for the new container, which is not started: %s', async (way, begin) => {
+        web();
+        await begin();
+        answerAgain();
+        await replaced();
+        await recover();
+        await recover();
+        expect(attention()).toEqual([expect.stringMatching(/web: it is down after/)]);
+        expect(host.changes()).toEqual([]);
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('is reported once Docker answers again', async () => {
+        web();
+        await STOPS[0][1]();
+        answerAgain();
+        await replaced();
+        host.hangs = (args) => args.includes('web');
+        await recover();
+        expect(attention()).toEqual([]);
+        answerAgain();
+        await recover();
+        expect(attention()).toHaveLength(1);
+    });
+
+    it('is not reported if someone has started the new one', async () => {
+        web();
+        await STOPS[0][1]();
+        answerAgain();
+        await replaced();
+        await api('start');
+        await recover();
+        down('web');
+        await recover();
+        expect(attention()).toEqual([]);
+    });
+
+    it('is not reported if the container was to be down', async () => {
+        web();
+        hang('stop');
+        await api('stop');
+        answerAgain();
+        await replaced();
+        await recover();
+        expect(attention()).toEqual([]);
+    });
+
+    it('is not reported for one that a primary removes and creates again, which starts it itself', async () => {
+        web();
+        await STOPS[0][1]();
+        answerAgain();
+        down('web');
+        const spec = inspectOf('web');
+        await api('remove');
+        await api('create', spec);
+        await recover();
+        expect(attention()).toEqual([]);
+    });
+});
+
 describe('a restart', () => {
     it('that Docker completes itself is not reported', async () => {
         web();

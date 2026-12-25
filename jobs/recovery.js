@@ -14,18 +14,22 @@ async function checkUnanswered(name, log) {
     const entry = unanswered.get(name);
     if (!entry) return;
     let row;
+    let isReplaced = false;
     let answered = true;
     try {
         row = await findContainer(entry.id ?? name);
+        // An update does not start the new container if that stop came before it
+        isReplaced = Boolean(entry.id) && row?.Name !== `/${name}`;
+        if (isReplaced) row = await findContainer(name);
     } catch {
         answered = false;
     }
     if (answered) {
         const { Running, StartedAt } = row?.State ?? {};
-        const isOther = !row || (entry.id && row.Name !== `/${name}`);
+        const isGone = !row || (isReplaced && row.Name !== `/${name}`);
         // Whatever stop there was has come before that start
-        const isStarted = Running && (!entry.stop || (entry.startedAt && entry.startedAt !== StartedAt));
-        if (isOther || isStarted) return unanswered.delete(name);
+        const isStarted = Running && (isReplaced || !entry.stop || (entry.startedAt && entry.startedAt !== StartedAt));
+        if (isGone || isStarted) return unanswered.delete(name);
         if (!Running) {
             unanswered.delete(name);
             clearCache();
