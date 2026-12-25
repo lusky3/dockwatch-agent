@@ -449,21 +449,31 @@ function refuseUnfinished(name) {
     if (unfinishedNames().has(name)) throw new Error(`an earlier update of ${name} is unfinished`);
 }
 
+/** Rejects, as 'held', if the pulled image must not be used. */
+async function reviewed(review, pulled) {
+    const reason = await review(pulled);
+    if (reason) throw Object.assign(new Error(reason), { held: true });
+}
+
 /** The checks that need the group's turn, and its journal entry. Nothing has been changed until this resolves. */
-async function prepare(names, before, beforeImage, pulled) {
+async function prepare(names, before, beforeImage, pulled, review) {
     const { rows, blocker } = await inspectGroup(names);
     if (rows[0].Id !== before.Id) throw new Error('the container was recreated during the pull');
     // The create goes by the tag
     const ref = before.Config.Image;
     if ((await inspect('image', ref))?.Id !== pulled.Id) throw new Error(`${ref} has changed since the pull`);
-    const hold = blocker ?? volumeHold(rows) ?? await firstHold(rows.slice(1));
-    if (hold) throw new Error(hold);
+    const lasting = blocker ?? volumeHold(rows);
+    if (lasting) throw new Error(lasting);
     const images = [beforeImage, ...await Promise.all(rows.slice(1).map((row) => needImage(row.Image, row.Name.slice(1))))];
     const sources = await Promise.all(rows.map((row, i) => withOwnMac(withoutImageDefaults(row, images[i]))));
     for (const name of names) {
         refuseUnfinished(name);
         if (await findByName(aside(name))) throw new Error(`an earlier update of ${name} is unfinished, see ${aside(name)}`);
     }
+    // Last, as they go by settings, and someone may have changed those during the pull or the wait
+    const hold = await firstHold(rows.slice(1));
+    if (hold) throw new Error(hold);
+    await reviewed(review, pulled);
     const containers = rows.map((row, i) => ({ name: names[i], id: row.Id, wasRunning: Boolean(row.State?.Running) }));
     writeJournal(names[0], { committed: false, containers });
     return { sources, containers };
@@ -482,8 +492,8 @@ async function undo(parent, containers, error, log) {
 }
 
 /** Swaps every container of the group. Resolves why it failed, or null. */
-async function replaceGroup(names, before, beforeImage, pulled, dependencies, log) {
-    const { sources, containers } = await prepare(names, before, beforeImage, pulled);
+async function replaceGroup(names, { before, beforeImage, pulled, dependencies, review }, log) {
+    const { sources, containers } = await prepare(names, before, beforeImage, pulled, review);
     const [parent] = names;
     try {
         for (const [i, entry] of containers.entries()) await swap(entry, sources[i], dependencies, log);
@@ -536,13 +546,12 @@ async function replace(name, log, review) {
     const pulled = await inspect('image', ref);
     if (!pulled?.Id) throw new Error('cannot find the image after the pull');
     if (pulled.Id === before.Image) return { status: 'unchanged', reason: 'the pull gave no new image' };
-    const hold = await review(pulled);
-    if (hold) return { status: 'held', reason: hold };
+    await reviewed(review, pulled);
 
     // Before the stop: the links are lost once the parent has gone
     const dependencies = await refreshDependencies();
     const names = groupOf(name, dependencies);
-    const failure = await inOrderAll(names.slice(1), () => whileReplacing(names, () => replaceGroup(names, before, beforeImage, pulled, dependencies, log)));
+    const failure = await inOrderAll(names.slice(1), () => whileReplacing(names, () => replaceGroup(names, { before, beforeImage, pulled, dependencies, review }, log)));
     // The links are the new ones now; the next caller derives them again anyway
     await refreshDependencies().catch(() => {});
     if (failure) return { status: 'failed', reason: failure };
@@ -555,7 +564,8 @@ async function replace(name, log, review) {
  * Updates a container to the newest image of its tag, along with those using
  * its network. Never rejects. Do not call it from inOrder().
  * @param {(image: object) => Promise<string|null>} [options.review]  given the image that
- *   was pulled, says why it must not be used after all. Nothing has been stopped by then.
+ *   was pulled, says why it must not be used after all. Asked after the pull, and again
+ *   right before the first stop.
  * @returns {Promise<{status: 'updated'|'unchanged'|'held'|'failed', reason?: string, preVersion?: string, postVersion?: string}>}
  */
 async function replaceContainer(name, { log = console.log, review = async () => null } = {}) {
@@ -563,7 +573,7 @@ async function replaceContainer(name, { log = console.log, review = async () => 
         // From before the pull, which is before any name is in replacing()
         return await whileUpdating(() => inOrder(assertRef(name), () => replace(name, log, review)));
     } catch (error) {
-        return { status: 'failed', reason: reasonOf(error) };
+        return { status: error.held ? 'held' : 'failed', reason: reasonOf(error) };
     }
 }
 

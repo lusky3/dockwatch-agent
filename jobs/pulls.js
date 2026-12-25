@@ -8,8 +8,8 @@ const { runStrict, runJson } = require('../utils/dockerCli');
 const { readJsonFile, writeJsonFile } = require('../utils/fileStore');
 const registry = require('../utils/registry');
 const { updateHold } = require('../utils/safety');
-const { isDue, minuteTracker } = require('../utils/schedule');
-const { getContainerRow, getContainerRows } = require('../utils/settings');
+const { isDue, isDisabled, minuteTracker, SCHEDULES } = require('../utils/schedule');
+const { getSettings, getContainerRow, getContainerRows } = require('../utils/settings');
 const { SUFFIX, replaceContainer, recover, stopBlocker, updateBlocker, unfinished, reasonOf, ageOf } = require('./update');
 
 // The `updates` setting. 3 only records what was found.
@@ -77,8 +77,19 @@ async function restart(name, log) {
     }
 }
 
-/** @param {object} job {settings, log, askRegistry, found: {available, updated}} */
-async function check(name, { settings, log, askRegistry, found }) {
+/** Whether the job has been turned off since it started. */
+const isOff = () => isDisabled(SCHEDULES.pulls, getSettings());
+
+/** Why the saved settings, as they are now, do not let `name` be updated to an image, or null. */
+function settingsHold(name, image, age) {
+    if (isOff()) return 'the task has been turned off';
+    const row = getContainerRow(name);
+    if (Number(row?.updates) !== UPDATE) return 'it is no longer set to update';
+    return updateHold({ image, age, minAge: row.minAge, settings: getSettings() });
+}
+
+/** @param {object} job {log, askRegistry, found: {available, updated}} */
+async function check(name, { log, askRegistry, found }) {
     const inspect = await inspectOne('container', name);
     if (inspect?.Name !== `/${name}`) return log(`${name}: gone`);
     const image = inspect.Config?.Image;
@@ -107,32 +118,27 @@ async function check(name, { settings, log, askRegistry, found }) {
     const blocker = planned === UPDATE ? await updateBlocker(name) : 'it was not set to update';
 
     // Read only now: the steps above can take minutes, and the settings may have changed
-    const row = getContainerRow(name);
-    const mode = Number(row?.updates);
-    if (!REPORTING.includes(mode)) return;
-    const { minAge } = row;
-    const notify = !truthy(row.disableNotifications);
-
-    if (mode === UPDATE) {
-        const hold = updateHold({ image, age, minAge, settings }) ?? blocker;
+    if (Number(getContainerRow(name)?.updates) === UPDATE) {
+        const hold = settingsHold(name, image, age) ?? blocker;
         if (hold) {
             log(`${name}: not updated, ${hold}`);
         } else {
             let installed = latest;
-            // The tag can have moved on since, to an image that was not asked about
             const review = async (pulled) => {
                 const own = (pulled.RepoDigests ?? []).map(digestOf);
-                if (own.includes(latest)) return null;
-                installed = own.at(-1) ?? latest;
-                age = ageOf(pulled);
-                return updateHold({ image, age, minAge, settings });
+                // The tag can have moved on since, to an image that was not asked about
+                if (!own.includes(latest)) {
+                    installed = own.at(-1) ?? latest;
+                    age = ageOf(pulled);
+                }
+                return settingsHold(name, image, age);
             };
             const result = await replaceContainer(name, { log, review });
             log(`${name}: ${result.status}${result.reason ? `, ${result.reason}` : ''}`);
             if (result.status === 'unchanged') return;
             if (result.status === 'updated') {
                 writePullEntry(name, installed, installed);
-                if (notify) found.updated.push({
+                if (!truthy(getContainerRow(name)?.disableNotifications)) found.updated.push({
                     container: name,
                     image: image.includes('/') ? image : `library/${image}`,
                     pre: { digest: current.replace('sha256:', ''), version: result.preVersion },
@@ -143,7 +149,10 @@ async function check(name, { settings, log, askRegistry, found }) {
             // It failed or was held back, so the update is still to be had
         }
     }
-    if (notify) found.available.push({ container: name, minAge, age: age ?? 0 });
+    // Again, as an update takes time too
+    const row = getContainerRow(name);
+    if (!REPORTING.includes(Number(row?.updates)) || truthy(row.disableNotifications)) return;
+    found.available.push({ container: name, minAge: row.minAge, age: age ?? 0 });
 }
 
 // --- The job ---
@@ -163,7 +172,7 @@ function markSeen(rows, now) {
     })();
 }
 
-async function run({ now, settings, log }) {
+async function run({ now, log }) {
     if (unfinished()) await recover(log);
 
     const nameByHash = new Map((await listNames()).map((name) => [md5(name), name]));
@@ -195,8 +204,13 @@ async function run({ now, settings, log }) {
         }
     };
     for (const container of due) {
+        // An update before this one can have taken minutes
+        if (isOff()) {
+            log('stopped: the task has been turned off');
+            break;
+        }
         if (container.restart) await attempt(container.name, () => restart(container.name, log));
-        if (container.check) await attempt(container.name, () => check(container.name, { settings, log, askRegistry, found }));
+        if (container.check) await attempt(container.name, () => check(container.name, { log, askRegistry, found }));
     }
 
     return {

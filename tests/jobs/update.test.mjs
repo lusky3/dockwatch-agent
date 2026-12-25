@@ -199,6 +199,16 @@ describe('replaceContainer', () => {
         expect(host.changes()).toEqual([PULL]);
     });
 
+    it('asks once more right before the first stop', async () => {
+        withDependents();
+        const answers = [null, 'switched off'];
+        const review = vi.fn(async () => answers.shift());
+        expect(await replaceContainer('web', { log, review })).toEqual({ status: 'held', reason: 'switched off' });
+        expect(host.changes()).toEqual([PULL]);
+        expect(host.state()).toEqual({ web: true, dep: true, idle: false });
+        expect(journal()).toBeNull();
+    });
+
     it('touches nothing when the tag has moved on since the pull', async () => {
         web();
         host.image(sha('9'));

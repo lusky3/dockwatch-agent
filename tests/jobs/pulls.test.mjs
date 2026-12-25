@@ -246,7 +246,13 @@ describe('an automatic update that is only reported', () => {
         outdated('web', { image: 'nginx:1' });
         await expectOnlyReported({});
         pulls._reset();
-        await run(NOW, { overrideBlacklist: '1' });
+        const override = (value) => t.getDb().prepare("UPDATE settings SET value = ? WHERE name = 'overrideBlacklist'").run(value);
+        override('1');
+        try {
+            await run(NOW, { overrideBlacklist: '1' });
+        } finally {
+            override('');
+        }
         expect(replaced('web')).toBe(true);
     });
 
@@ -288,6 +294,102 @@ describe('an automatic update that is only reported', () => {
         };
         expect((await run()).notifications).toHaveLength(reports ? 1 : 0);
         expect(host.changes()).toEqual([]);
+    });
+
+    describe('when it is changed after the check,', () => {
+        const setRow = (fields) => {
+            for (const [key, value] of Object.entries(fields)) t.getDb().prepare(`UPDATE container_settings SET ${key} = ?`).run(value);
+        };
+        const setSetting = (name, value) => t.getDb().prepare('UPDATE settings SET value = ? WHERE name = ?').run(value, name);
+        afterEach(() => {
+            setSetting('taskPullsDisabled', '0');
+            setSetting('overrideBlacklist', '');
+        });
+
+        const PULLED = (args) => args[0] === 'image' && args[1] === 'pull';
+        // The last look at a container before the first is stopped
+        const LAST = (args) => args[0] === 'container' && args[1] === 'inspect' && args[2] === 'web-dwa-old';
+        const change = (when, fn) => {
+            let done = false;
+            host.after = (args) => {
+                if (done || !when(args)) return;
+                done = true;
+                fn();
+            };
+            const { fail } = host;
+            // An inspect of something that is not there does not succeed
+            host.fail = (args) => {
+                host.after(args);
+                return fail(args);
+            };
+        };
+        const expectHeld = async (settings) => {
+            const { notifications } = await run(NOW, settings);
+            expect(host.changes()).toEqual([['image', 'pull', host.find('web').Config.Image]]);
+            expect(host.state()).toEqual({ web: true });
+            expect(fs.existsSync(JOURNAL)).toBe(false);
+            expect(pullFile()[md5('web')]).toMatchObject({ regctlDigest: REMOTE, imageDigest: LOCAL });
+            return notifications;
+        };
+
+        describe.each([['during the pull', PULLED], ['while the replacement is prepared', LAST]])('%s,', (_, when) => {
+            it.each([
+                ['to notify only', { updates: 2 }, [{ minAge: 0, age: 30 }]],
+                ['to record only', { updates: 3 }, []],
+                ['to off', { updates: 0 }, []],
+                ['to a higher minimum age', { minAge: 90 }, [{ minAge: 90, age: 30 }]],
+                ['to notify only, muted', { updates: 2, disableNotifications: 1 }, []],
+            ])('%s', async (__, fields, reported) => {
+                outdated('web');
+                change(when, () => setRow(fields));
+                expect(await expectHeld()).toEqual(reported.length ? [available({ container: 'web', ...reported[0] })] : []);
+                expect(logged()).toContain('web: held');
+            });
+
+            it('by removing its settings', async () => {
+                outdated('web');
+                change(when, () => t.getDb().prepare('DELETE FROM container_settings').run());
+                expect(await expectHeld()).toEqual([]);
+            });
+
+            it('by turning the whole task off', async () => {
+                outdated('web');
+                change(when, () => setSetting('taskPullsDisabled', '1'));
+                expect(await expectHeld()).toHaveLength(1);
+            });
+
+            it('by turning the skip list back on', async () => {
+                outdated('web', { image: 'nginx:1' });
+                setSetting('overrideBlacklist', '1');
+                change(when, () => setSetting('overrideBlacklist', ''));
+                expect(await expectHeld({ overrideBlacklist: '1' })).toHaveLength(1);
+            });
+        });
+
+        it('for a container whose turn has not come yet', async () => {
+            outdated('one');
+            outdated('two', { char: 'b' });
+            change(PULLED, () => setSetting('taskPullsDisabled', '1'));
+            await run();
+            expect([replaced('one'), replaced('two')]).toEqual([false, false]);
+            expect(host.changes()).toEqual([['image', 'pull', 'one:1']]);
+        });
+
+        it('while it waits for the turn of a dependent', async () => {
+            const { inOrder } = require('../../utils/containerActions.js');
+            outdated('web');
+            host.tags['app:1'] = OLD;
+            host.add('dep', { id: id('d'), network: `container:${id('a')}` });
+            let release;
+            const held = inOrder('dep', () => new Promise((resolve) => { release = resolve; }));
+            const done = run();
+            await vi.waitFor(() => expect(host.changes()).toHaveLength(1));
+            await new Promise((resolve) => { setTimeout(resolve, 50); });
+            setRow({ updates: 0 });
+            release();
+            await Promise.all([held, done]);
+            expect(host.changes()).toHaveLength(1);
+        });
     });
 
     it('when a dependent would move to another image', async () => {
