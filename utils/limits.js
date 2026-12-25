@@ -30,9 +30,30 @@ const lengthOf = (text) => [...String(text)].length;
 const cut = (text, length) => [...String(text)].slice(0, length).join('');
 const tidy = (cron) => String(cron).trim().replaceAll(/\s+/g, ' ');
 
-// MySQL's unique keys ignore case, accents and trailing spaces
+// Unique keys of upstream's tables use utf8mb4_unicode_ci, which ignores case,
+// accents and trailing spaces. So does this collator, but for the characters below.
 const collator = new Intl.Collator('und', { sensitivity: 'base' });
-const sameName = (a, b) => collator.compare(String(a).trimEnd(), String(b).trimEnd()) === 0;
+const equal = (a, b) => collator.compare(a, b) === 0;
+const isPadding = (char) => equal(char, ' ') || equal(char, '');
+
+// Alike here, but not there. Each gets a character of its own that nobody types.
+const APART = ['Øø\u01fe\u01ff', 'Đđ', 'Ðð', 'Łł', 'Ħħ\u210f', 'Її', 'Ўў', 'Ќќ', 'Ѓѓ', '\u2018', '\u2019', '\u201c', '\u201d'];
+const FOLD = new Map(APART.flatMap((chars, i) => [...chars].map((char) => [char, String.fromCodePoint(0xe000 + i)])));
+// Alike there, but not here
+const ALIKE = { '\u06de': '', '\u0675': '\u0627\u0621', '\u0676': '\u0648\u0621', '\u0677': '\u06c7\u0621', '\u0678': '\u064a\u0621', '\ufbdd': '\u06c7\u0621' };
+for (const [char, as] of Object.entries(ALIKE)) FOLD.set(char, as);
+for (let n = 1; n <= 4; n += 1) FOLD.set(String.fromCodePoint(0x9f3 + n), String(n));
+for (let code = 0x10d0; code <= 0x10f5; code += 1) FOLD.set(String.fromCodePoint(code), String.fromCodePoint(code - 0x30));
+
+function fold(name) {
+    // To it, all emoji and other characters above U+FFFF are one and the same
+    const chars = [...String(name)].map((char) => (char.length > 1 ? '\uffff' : FOLD.get(char) ?? char));
+    while (chars.length && isPadding(chars.at(-1))) chars.pop();
+    return chars.join('');
+}
+
+/** Whether upstream's database takes the two for one. */
+const sameName = (a, b) => equal(fold(a), fold(b));
 
 const invalid = (message) => Object.assign(new Error(message), { status: 400 });
 
