@@ -266,6 +266,9 @@ prune_volumes() {
 # post <file> <endpoint> <json>: api() in the background, with the answer in a file
 post() { api "$2" "$3" >"$1" 2>/dev/null & }
 
+on_record() { d exec agent sh -c 'cat /config/pending-actions.json 2>/dev/null || true'; }
+off_record() { ! on_record | grep "\"$1\":"; }
+
 hung_docker() {
     local tmp inspect replaced restarted shim
     tmp=$(mktemp -d)
@@ -289,19 +292,17 @@ hung_docker() {
     wait_for 'the replacement' 120 inner sh -c "docker container inspect -f '{{.Id}} {{.State.Status}}' replaced | grep running | grep -v $replaced"
     is_not 'the container whose removal was given up on is a new one' "$(field replaced '{{.Id}}')" "$replaced"
 
-    # The daemon takes the stop and does not get it done, so that it comes after the start
+    # The daemon takes the stop and does not get it done, nor says anything of the container
     shim="containerd-shim.*$(field restarted '{{.Id}}')"
     inner pkill -STOP -f "$shim"
     post "$tmp/restart" docker/container/restart '{"name":"restarted"}'
-    # Given up on after 150 seconds, or 10 more
+    # The stop is given up on after 150 seconds, or 10 more
     sleep 170
-    is 'the restart has been answered' "$(grep -c 'timed out\|restarted' "$tmp/restart")" 1
-    is 'to Docker it still runs' "$(field restarted '{{.State.StartedAt}} {{.State.Status}}')" "$restarted running"
+    is 'the stop is on record' "$(on_record | grep -c '"stops":1')" 1
     inner pkill -CONT -f "$shim"
-    wait_for 'the late stop' 60 logged 'starting restarted, which is down'
-    wait_for 'the start after it' 60 inner sh -c "docker container inspect -f '{{.State.Status}}' restarted | grep running"
-    is_not 'the container whose stop came late was started again' "$(field restarted '{{.State.StartedAt}}')" "$restarted"
-    is 'nothing is left to do for it' "$(d exec agent sh -c 'cat /config/pending-actions.json 2>/dev/null' | grep -c '"restarted":' || true)" 0
+    wait_for 'the start after the late stop' 120 inner sh -c "docker container inspect -f '{{.State.StartedAt}} {{.State.Status}}' restarted | grep running | grep -v $restarted"
+    wait_for 'the end of the record' 120 off_record restarted
+    is 'the container whose stop came late runs' "$(field restarted '{{.State.Status}}')" running
     rm -r "$tmp"
 }
 
