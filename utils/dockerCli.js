@@ -7,6 +7,13 @@ const MAX_BUFFER = 64 * 1024 * 1024;
 let _exec = childProcess.execFile;
 
 /**
+ * Whether Docker has said nothing of what became of a command. Whatever its error text
+ * speaks of, a reply of the daemon is an answer.
+ */
+const isNoAnswer = (error, stderr) => Boolean(error) && !/error response from daemon/i.test(stderr)
+    && (Boolean(error.killed) || /^(error during connect|cannot connect to the docker daemon)/im.test(stderr));
+
+/**
  * Run `docker <args>` without a shell. Resolves on any exit status; rejects only
  * when the binary itself cannot be run. Ends soon after `timeoutMs`, whatever
  * becomes of the command. `env` is added to the process's own.
@@ -19,7 +26,7 @@ function exec(args, { input, env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
                 let failure = '';
                 if (error?.killed) failure = 'Error: docker command timed out\n';
                 if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') failure = 'Error: docker output was too large and has been cut off\n';
-                resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr) + failure });
+                resolve({ ok: !error, noAnswer: isNoAnswer(error, String(stderr)), stdout: String(stdout), stderr: String(stderr) + failure });
             });
         // The command may exit before reading its input
         child?.stdin?.on('error', () => {});
@@ -27,7 +34,7 @@ function exec(args, { input, env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     });
 }
 
-/** {stdout, stderr}, for callers that care which is which. */
+/** {ok, noAnswer, stdout, stderr}, for callers that care which is which. */
 const runStreams = exec;
 
 /** stdout followed by stderr, like upstream's `2>&1`. */
@@ -38,8 +45,8 @@ async function run(args, opts) {
 
 /** Like run(), but a failed command rejects with docker's error text. */
 async function runStrict(args, opts) {
-    const { ok, stdout, stderr } = await exec(args, opts);
-    if (!ok) throw new Error(stderr.trim() || 'docker command failed');
+    const { ok, noAnswer, stdout, stderr } = await exec(args, opts);
+    if (!ok) throw Object.assign(new Error(stderr.trim() || 'docker command failed'), { noAnswer });
     return stdout;
 }
 

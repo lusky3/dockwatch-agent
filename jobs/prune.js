@@ -12,8 +12,8 @@ const update = require('./update');
 const PRUNE_TIMEOUT_MS = 15 * 60_000;
 
 /**
- * Why nothing may be pruned now, or null. What an update, of the agent or by a
- * primary, has pulled or set aside is used by no running container, and would go.
+ * Why nothing may be pruned now, or null. What an update has pulled or set aside
+ * is used by no running container, and would go.
  */
 function blocker() {
     const names = [...update.replacing()];

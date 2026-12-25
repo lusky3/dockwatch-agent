@@ -3,10 +3,10 @@
 const crypto = require('node:crypto');
 const getDocker = require('./docker');
 const getDb = require('./database');
-const { runStreams, runStrict, runJson, assertRef } = require('./dockerCli');
+const { run, runStreams, runStrict, runJson, assertRef } = require('./dockerCli');
 const { readJsonFile, writeJsonFile } = require('./fileStore');
-const { clearCache } = require('./processList');
 const pending = require('./pending');
+const { clearCache } = require('./processList');
 const { whileUpdating } = require('./pruneLock');
 const buildCreatePayload = require('./createPayload');
 const { truthy } = require('../middleware/params');
@@ -93,136 +93,33 @@ function stopCommand(name, inspect) {
     return { args: [...args, name], timeoutMs };
 }
 
-// --- Stops and starts, on record in utils/pending.js from before they are sent ---
+const startCommand = (name) => ({ args: ['container', 'start', name], timeoutMs: ACTION_TIMEOUT_MS });
 
-/** Inspect data of a container by name or ID, or null if there is none. Rejects if Docker cannot say. */
-const findContainer = async (ref) => JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }))[0] ?? null;
-
-/** The same, or null if Docker cannot say. */
-const inspectRef = (ref) => findContainer(ref).catch(() => null);
-
-/** By name only: Docker also takes one nobody has as the start of an ID. */
-const named = (row, name) => (row?.Name === `/${name}` ? row : null);
-const look = async (name) => named(await inspectRef(name), name);
-
+const send = ({ args, timeoutMs }) => runStreams(args, { timeoutMs });
 const output = ({ stdout, stderr }) => stdout + stderr;
-const reasonIn = ({ ok, stderr }) => (ok ? null : stderr.trim() || 'docker command failed');
-function orThrow(result) {
-    const reason = reasonIn(result);
-    if (reason) throw new Error(reason);
+/** Stops what a caller names, waiting out its own grace period: a start sent before that would be undone by the stop. */
+const stopContainer = async (ref) => output(await send(stopCommand(ref, await inspectRef(ref))));
+
+/** Sends what stops a container for a restart, on record from before that. One that was not running is not. */
+async function sendRestart(command, row) {
+    if (row?.State?.Running) pending.restartSent(row);
+    const result = await send(command);
+    if (row && !result.noAnswer) pending.stopAnswered(row.Id);
+    return result;
 }
 
-const NO_CONTAINER = /no such container/i;
-// Docker was not asked, or has nothing to stop. After any other failure the
-// container can still go down, even when Docker has answered with an error.
-const NOT_STOPPING = /no such container|cannot connect to the docker daemon|is not running|permission denied/i;
-// Docker has not said no
-const NO_ANSWER = /timed out|timeout|cannot connect|error during connect|connection (reset|refused)|\bEOF\b|deadline exceeded|context canceled/i;
-
-/** What the record of a container goes by. */
-const keyOf = (ref, row) => (row?.Name ?? ref).replace(/^\//, '');
-
-/**
- * Sends a command that stops a container and may start it again.
- * @param {object|null} row  its inspect data, if there is any to be had
- * @param {boolean} options.wanted  whether it is to run afterwards. It then stays on record until pending.settled().
- */
-async function sendStop(ref, row, { wanted, command = stopCommand(ref, row) }) {
-    const key = keyOf(ref, row);
-    pending.stopSent(key, row, wanted);
-    let result = { ok: false };
-    let sent = false;
-    try {
-        result = await runStreams(command.args, { timeoutMs: command.timeoutMs });
-        sent = result.ok || !NOT_STOPPING.test(result.stderr);
-        return result;
-    } finally {
-        if (result.ok || !sent) pending.stopAnswered(key, result.ok);
-    }
+async function sendStart(ref) {
+    const result = await send(startCommand(ref));
+    pending.startAnswered(ref, result);
+    return result;
 }
 
-/**
- * Starts a container. If Docker does not answer, that stays on record and is seen to later. If it
- * refuses, that is so only for one that the agent, or a stop it gave up on, has taken down.
- * @param {boolean} [options.recorded]  it is on record elsewhere that it is to run
- */
-async function sendStart(ref, { recorded = false } = {}) {
-    // Only a name leads to the record
-    const row = /^\/?[0-9a-f]+$/.test(ref) ? await inspectRef(ref) : null;
-    const key = keyOf(ref, row);
-    const { stops, wanted } = pending.get(key) ?? {};
-    if (stops) {
-        const now = row ?? await inspectRef(ref);
-        if (now) pending.seen(key, now);
-    }
-    const known = Boolean(stops || wanted);
-    if (known || !recorded) pending.startSent(key);
-    let refused = !known;
-    try {
-        const result = await runStreams(['container', 'start', ref], { timeoutMs: ACTION_TIMEOUT_MS });
-        if (result.ok) {
-            // It does nothing if the container still runs, and says the same
-            pending.settled(key, { restarted: pending.get(key)?.down });
-            pending.release(key);
-        }
-        refused = !result.ok && (NO_CONTAINER.test(result.stderr) || (!known && !NO_ANSWER.test(result.stderr)));
-        return result;
-    } finally {
-        if (refused) pending.unwanted(key);
-    }
-}
-
-/** Runs a step a primary has asked for, the next of which may need an image or network that nothing uses now. */
-async function asStep(timeoutMs, step) {
-    pending.renewHolds(timeoutMs);
-    try {
-        return await step();
-    } finally {
-        pending.renewHolds();
-    }
-}
-
-// What a caller names. A stop waits out the container's own grace period, or it would be given up on too early.
-
-async function stopContainer(ref, { restarting = false } = {}) {
+/** The first step of a restart, which startContainer() goes on with. */
+async function stopToRestart(ref) {
     const row = await inspectRef(ref);
-    const command = stopCommand(ref, row);
-    return asStep(command.timeoutMs, async () => output(await sendStop(ref, row, { wanted: restarting, command })));
+    return output(await sendRestart(stopCommand(ref, row), row));
 }
 const startContainer = async (ref) => output(await sendStart(ref));
-
-async function killContainer(ref) {
-    const command = { args: ['container', 'kill', ref], timeoutMs: ACTION_TIMEOUT_MS };
-    return asStep(command.timeoutMs, async () => output(await sendStop(ref, await inspectRef(ref), { wanted: false, command })));
-}
-
-const removeById = (id) => runStreams(['container', 'rm', '-f', id], { timeoutMs: ACTION_TIMEOUT_MS });
-
-/**
- * Removes what a caller names. Unless Docker says that it has gone it stays on record, so that
- * a create of that name can finish it first. By ID: a removal that comes late must not take a
- * new container of that name.
- * @param {Set<object>} earlier  the creates that this takes back, see pending.creates()
- */
-async function removeContainer(ref, earlier) {
-    let row;
-    try {
-        row = await findContainer(ref);
-    } catch (error) {
-        pending.removalSent(keyOf(ref), null, earlier);
-        return `Error: not removed, as Docker cannot say which container that is: ${error.message}\n`;
-    }
-    const key = keyOf(ref, row);
-    pending.removalSent(key, row?.Id ?? null, earlier);
-    pending.hold(key);
-    try {
-        const result = await removeById(row?.Id ?? ref);
-        if (result.ok || NO_CONTAINER.test(result.stderr)) pending.removed(key);
-        return row ? output(result).replaceAll(row.Id, ref) : output(result);
-    } finally {
-        pending.renewHolds();
-    }
-}
 
 // --- Create ---
 
@@ -261,7 +158,7 @@ async function removeLateCreate(name) {
     if (row?.State?.Status !== 'created') return;
     if (!entry.ids.includes(row.Id) && !(entry.open && Date.parse(row.Created) >= entry.since)) return;
     // If it stays, Docker refuses the new one and says why
-    await runStreams(['container', 'rm', row.Id], { timeoutMs: ACTION_TIMEOUT_MS });
+    await run(['container', 'rm', row.Id], { timeoutMs: ACTION_TIMEOUT_MS });
 }
 
 /**
@@ -370,7 +267,8 @@ async function refreshDependencies() {
 /** Why a command failed, or null. */
 async function failureOf(sent) {
     try {
-        return reasonIn(await sent);
+        const { ok, stderr } = await sent;
+        return ok ? null : stderr.trim() || 'docker command failed';
     } catch (error) {
         return error.message;
     }
@@ -390,16 +288,28 @@ const pause = () => new Promise((resolve) => { setTimeout(resolve, retryDelayMs)
 /** Running, and not between two starts of a crash loop. Docker lets nothing join its network then. */
 const isUp = (inspect) => Boolean(inspect?.State?.Running) && !inspect.State.Restarting;
 
+/** Inspect data of a container by name or ID, or null if there is none. Rejects if Docker cannot say. */
+const findContainer = async (ref) => JSON.parse(await runJson(['container', 'inspect', ref], { strict: true }))[0] ?? null;
+
+/** The same, or null if there is none to be had. */
+const inspectRef = (ref) => findContainer(ref).catch(() => null);
+
+/** The same by name only: Docker also takes one nobody has as the start of an ID. */
+async function look(name) {
+    const row = await inspectRef(name);
+    return row?.Name === `/${name}` ? row : null;
+}
+
 /**
  * Restarts one container; returns why it failed, or null. A failed start is tried again.
  * @param {object|null} inspect  its inspect data, if there is any to be had
  */
 async function restart(name, inspect) {
-    let error = await failureOf(sendStop(name, inspect, { wanted: true, command: restartCommand(name, inspect) }));
-    // Still running: it was not stopped, so there is nothing to start. A stop that is still
-    // to come stays on record, and so does the start after it.
+    let error = await failureOf(sendRestart(restartCommand(name, inspect), inspect));
+    // Still running: it was not stopped, so there is nothing to start. If Docker gave no
+    // answer it can still be stopped, and jobs/recovery.js looks after that.
     if (!error || (await look(name))?.State?.Running) {
-        pending.settled(name, { restarted: !error });
+        if (pending.get(name)?.stopped) pending.drop(name);
         return error;
     }
     for (let retry = 0; error && retry < START_RETRIES; retry += 1) {
@@ -528,6 +438,5 @@ const _setCreateTimeout = (ms = CREATE_TIMEOUT_MS) => { createTimeoutMs = ms; };
 
 module.exports = {
     SUFFIX, findParent, isUp, _setRetryDelay, _setCreateTimeout, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
-    inOrder, inOrderOf, stopCommand, findContainer, named, look, pause, sendStop, sendStart, orThrow, restart, attachedTo,
-    ACTION_TIMEOUT_MS, stopContainer, startContainer, killContainer, removeContainer, removeById, createContainer, removeLateCreate, createFromInspect, refreshDependencies, restartWithDependencies,
+    ACTION_TIMEOUT_MS, inOrder, inOrderOf, stopCommand, startCommand, findContainer, attachedTo, stopContainer, stopToRestart, startContainer, createContainer, removeLateCreate, createFromInspect, refreshDependencies, restartWithDependencies,
 };

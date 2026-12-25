@@ -320,7 +320,7 @@ describe('a container named by its ID', () => {
     /** Whether each kind of command may finish, and what an inspect says. */
     const withContainer = (row) => t.docker((args) => {
         if (args[1] !== 'inspect') return { stdout: `${args[1]}\n` };
-        return row && [row.Id, row.Name.slice(1)].some((ref) => ref.startsWith(args[2].replace('/', ''))) ? { stdout: lines(row) } : { code: 1, stderr: `Error: No such container: ${args[2]}` };
+        return row && [row.Id, row.Name.slice(1)].some((ref) => ref.startsWith(args[2])) ? { stdout: lines(row) } : { code: 1, stderr: `Error: No such container: ${args[2]}` };
     });
     const changes = () => t.args().filter((args) => args[1] !== 'inspect');
     const holdQueue = (name) => {
@@ -347,7 +347,7 @@ describe('a container named by its ID', () => {
             await release();
             expect((await answer).status).toBe(200);
             // Never something else that has the name by now
-            expect(changes()[0].at(-1)).toBe(action === 'remove' ? ID : ref);
+            expect(changes()[0].at(-1)).toBe(ref);
         });
     });
 

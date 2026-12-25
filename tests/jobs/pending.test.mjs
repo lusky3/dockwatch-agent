@@ -1,6 +1,6 @@
-// What Docker does after the agent has given up on it must not leave a container
-// stopped or gone. host.hangs() makes a command time out, and host.land() has Docker
-// carry it out after all.
+// The agent finishes a restart and the undoing of an update that Docker gave no answer
+// to, for ten minutes. It starts nothing else later on. host.hangs() makes a command go
+// without an answer, and host.land() has Docker carry it out after all.
 import { createRequire } from 'module';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,23 +14,26 @@ const actions = require('../../utils/containerActions.js');
 const update = require('../../jobs/update.js');
 const prune = require('../../jobs/prune.js');
 const recovery = require('../../jobs/recovery.js');
-const { settleAll, _setRetry } = require('../../utils/settle.js');
 const getDocker = require('../../utils/docker.js');
+const { runStreams } = require('../../utils/dockerCli.js');
 
 const JOURNAL = path.join(t.dir, 'update-journal.json');
+const PULLS_LOG = path.join(t.dir, 'logs', 'crons', 'pulls.log');
+const NOTIFY_LOG = path.join(t.dir, 'logs', 'notifications');
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 const log = vi.fn();
 const logged = () => log.mock.calls.flat().join('\n');
-const DAY = 24 * 60 * 60_000;
+const pullsLog = () => (fs.existsSync(PULLS_LOG) ? fs.readFileSync(PULLS_LOG, 'utf8') : '');
 
 let host;
 beforeEach(() => {
     t.reset();
     log.mockClear();
-    fs.rmSync(JOURNAL, { force: true });
+    for (const file of [JOURNAL, PULLS_LOG, NOTIFY_LOG]) fs.rmSync(file, { force: true, recursive: true });
     t.fileStore.writeJsonFile('dependency', {});
     update._setDelay(1);
     actions._setRetryDelay(1);
-    _setRetry(0);
     host = fakeHost(t);
     host.image(sha('1'));
     host.image(sha('2'));
@@ -44,484 +47,340 @@ afterEach(() => {
 });
 
 const web = (fields) => host.add('web', { id: id('a'), ...fields });
-const dep = () => host.add('dep', { id: id('b'), network: `container:${id('a')}` });
 const hang = (...commands) => { host.hangs = (args) => args[0] === 'container' && commands.includes(args[1]); };
 const answerAgain = () => { host.hangs = () => false; };
 /** The daemon does what it was asked, and then answers again. */
 const land = () => { answerAgain(); host.land(); };
 const api = async (action, body = { name: 'web' }) => (await t.post(`/api/docker/container/${action}`, body)).body.response?.result;
-const settle = () => settleAll(log);
+const later = (ms) => {
+    const now = Date.now();
+    vi.restoreAllMocks();
+    vi.spyOn(Date, 'now').mockReturnValue(now + ms);
+};
 const restartAgent = () => pending._reload();
+/** Everything the agent does later on. */
+const recover = async () => {
+    await recovery.finishRestarts(log);
+    await update.recover(log);
+};
 const inspectOf = (name) => ({ inspect: JSON.stringify([host.find(name)]) });
 const pruned = (command = async () => 'pruned') => prune.unlessUpdating(command, (reason) => `held: ${reason}`);
+const down = (name) => { host.find(name).State.Running = false; };
 
-describe('a stop that comes after it was given up on', () => {
-    it.each([false, true])('in an update: the container put back is started again, agent restarted: %s', async (restarted) => {
+/** An unanswered restart, through the API or by a job, or an unanswered stop of an update. */
+const WAYS = [
+    ['a restart through the API', async () => { hang('stop'); await api('restart'); }],
+    ['a restart by a job', async () => { hang('restart'); await actions.restartWithDependencies('web'); }],
+    ['an update', async () => { hang('stop'); await update.replaceContainer('web', { log }); }],
+];
+
+describe.each(WAYS)('%s without an answer', (way, begin) => {
+    beforeEach(async () => {
         web();
-        hang('stop');
-        const { status, reason } = await update.replaceContainer('web', { log });
-        expect(status).toBe('failed');
-        expect(reason).toContain('yet to finish a stop of web');
+        await begin();
+        answerAgain();
         expect(host.state()).toEqual({ web: true });
-        await settle();
-        expect(pending.isBusy('web')).toBe(true);
-        if (restarted) restartAgent();
-        land();
-        expect(host.state()).toEqual({ web: false });
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(pending.names()).toEqual([]);
-        expect(fs.existsSync(pending.FILE)).toBe(false);
     });
 
-    it('in an update that the agent was killed in', async () => {
+    it.each([false, true])('is finished when the stop comes, agent restarted: %s', async (restarted) => {
+        await recover();
+        expect(host.changes().filter((args) => args[1] === 'start').length).toBeLessThan(2);
+        if (restarted) restartAgent();
+        down('web');
+        await recover();
+        expect(host.state()).toEqual({ web: true });
+        expect(pending.names()).toEqual([]);
+        expect(update.unfinished()).toBe(false);
+        // Once
+        down('web');
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it.each([[false, 11 * MINUTE], [true, 11 * MINUTE], [true, 30 * DAY]])('is not after ten minutes, only reported, agent restarted: %s', async (restarted, ms) => {
+        await recover();
+        down('web');
+        if (restarted) restartAgent();
+        later(ms);
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+        expect(logged() + pullsLog()).toMatch(/needs attention: web: .* is down, and is not started/);
+        later(MINUTE);
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+        expect(pending.names()).toEqual([]);
+        expect(update.unfinished()).toBe(false);
+    });
+
+    it('is reported after ten minutes if the stop has not come', async () => {
+        await recover();
+        later(11 * MINUTE);
+        await recover();
+        expect(logged() + pullsLog()).toMatch(/needs attention: web: .* still runs/);
+        expect(update.unfinished()).toBe(false);
+        expect(await pruned()).toBe('pruned');
+    });
+
+    it.each(['stop', 'kill', 'remove'])('is over once someone uses %s through the agent', async (action) => {
+        await recover();
+        await api(action);
+        await recover();
+        restartAgent();
+        await recover();
+        expect(host.state().web ?? false).toBe(false);
+        expect(host.changes().at(-1)[1]).toBe(action === 'remove' ? 'rm' : action);
+    });
+
+    it('is over once someone stops it by ID while Docker does not say which that is', async () => {
+        await recover();
+        host.hangs = (args) => args[1] === 'inspect';
+        await api('stop', { name: id('a') });
+        answerAgain();
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('is over once someone has started it, whatever becomes of it', async () => {
+        await recover();
+        Object.assign(host.find('web').State, { Running: false, StartedAt: '2027-01-01T00:00:00Z' });
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('never starts another container of that name, nor the old one under another', async () => {
+        await recover();
+        down('web');
+        host.find('web').Name = '/web-1';
+        host.add('web', { id: id('f'), running: false });
+        await recover();
+        expect(host.state()).toEqual({ 'web-1': false, web: false });
+        host.containers.shift();
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('holds off prunes and updates of it meanwhile', async () => {
+        await recover();
+        expect(await pruned()).toContain('unfinished');
+        expect(await update.replaceContainer('web', { log })).toMatchObject({ status: 'failed', reason: expect.stringContaining('unfinished') });
+    });
+});
+
+describe('an update without an answer to its stop', () => {
+    it('keeps its journal until then, and gives those on its network that back', async () => {
+        web();
+        host.tags['dep:1'] = sha('1');
+        host.add('dep', { id: id('b'), image: 'dep:1', network: `container:${id('a')}` });
+        hang('stop');
+        expect((await update.replaceContainer('web', { log })).reason).toContain('waiting for a stop');
+        expect(update.unfinished()).toBe(true);
+        land();
+        await recover();
+        expect(host.state()).toEqual({ web: true, dep: true });
+        expect(Date.parse(host.find('dep').State.StartedAt)).toBeGreaterThan(Date.parse(host.find('web').State.StartedAt));
+        expect(update.unfinished()).toBe(false);
+    });
+
+    it('is undone however late if the agent was cut off in it', async () => {
         web();
         hang('stop');
         let atStop;
         const { hangs } = host;
         host.hangs = (args) => {
-            if (args[1] === 'stop') atStop = [JOURNAL, pending.FILE].map((file) => [file, fs.readFileSync(file, 'utf8')]);
+            if (args[1] === 'stop') atStop = fs.readFileSync(JOURNAL, 'utf8');
             return hangs(args);
         };
         await update.replaceContainer('web', { log });
-        for (const [file, text] of atStop) fs.writeFileSync(file, text);
-        restartAgent();
-        await update.recover(log);
+        fs.writeFileSync(JOURNAL, atStop);
         land();
-        await settle();
+        later(DAY);
+        await recover();
         expect(host.state()).toEqual({ web: true });
-        expect(pending.names()).toEqual([]);
+        expect(update.unfinished()).toBe(false);
     });
+});
 
-    it('in an update: it is not updated again, and nothing is pruned, until then', async () => {
+describe('a restart', () => {
+    it('that Docker completes itself is not touched', async () => {
         web();
-        hang('stop');
-        await update.replaceContainer('web', { log });
-        answerAgain();
-        expect(await update.replaceContainer('web', { log })).toMatchObject({ status: 'failed', reason: expect.stringContaining('yet to finish') });
-        expect(await pruned()).toContain('held: ');
-        land();
-        host.find('web').State.Running = false;
-        await settle();
-        expect(await pruned()).toBe('pruned');
-        expect((await update.replaceContainer('web', { log })).status).toBe('updated');
-    });
-
-    it('in an update: those on its network get that back', async () => {
-        web();
-        dep();
-        hang('stop');
-        await update.replaceContainer('web', { log });
-        land();
-        await settle();
-        const { web: parent, dep: dependent } = Object.fromEntries(host.containers.map((c) => [c.Name.slice(1), Date.parse(c.State.StartedAt)]));
-        expect(host.state()).toEqual({ web: true, dep: true });
-        expect(dependent).toBeGreaterThan(parent);
-        expect(pending.names()).toEqual([]);
-    });
-
-    it.each([false, true])('in a restart through the API, agent restarted: %s', async (restarted) => {
-        web();
-        hang('stop');
-        await api('restart');
-        // Its turn is over
-        expect(await actions.inOrder('web', async () => 'next')).toBe('next');
-        expect(host.state()).toEqual({ web: true });
-        if (restarted) restartAgent();
-        land();
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(pending.names()).toEqual([]);
-    });
-
-    it('in a restart by a job', async () => {
-        web();
-        dep();
-        // Docker carries out the stop, and then not the start
-        host.hangs = (args) => args[1] === 'restart';
-        const results = await actions.restartWithDependencies('web');
-        expect(results.map((result) => result.ok)).toEqual([false, false]);
-        answerAgain();
-        host.find('web').State.Running = false;
-        await settle();
-        expect(host.state()).toEqual({ web: true, dep: true });
-        expect(Date.parse(host.find('dep').State.StartedAt)).toBeGreaterThan(Date.parse(host.find('web').State.StartedAt));
-        expect(pending.names()).toEqual([]);
-    });
-
-    it('in a restart by a job that Docker completes itself', async () => {
-        web();
-        host.hangs = (args) => args[1] === 'restart';
+        hang('restart');
         await actions.restartWithDependencies('web');
         land();
         t.calls.length = 0;
-        await settle();
+        await recover();
         expect(host.changes()).toEqual([]);
         expect(pending.names()).toEqual([]);
     });
 
-    it('is not taken for done because the container has crashed and Docker started it', async () => {
+    it('whose start gets no answer is finished', async () => {
         web();
-        hang('stop');
-        await api('restart');
-        Object.assign(host.find('web'), { RestartCount: 1 });
-        host.find('web').State.StartedAt = '2027-01-01T00:00:00Z';
-        await settle();
-        land();
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('starts it again as often as stops were given up on', async () => {
-        web();
-        hang('stop');
-        await api('restart');
-        await api('restart');
-        answerAgain();
-        for (let i = 0; i < 2; i += 1) {
-            host.find('web').State.Running = false;
-            await settle();
-            expect(host.state()).toEqual({ web: true });
-        }
-        // From here on it is someone else
-        host.find('web').State.Running = false;
-        await settle();
-        expect(host.state()).toEqual({ web: false });
-    });
-
-    it.each(['stop', 'kill'])('after a %s that was followed by a start', async (command) => {
-        web();
-        hang(command);
-        await api(command);
-        expect(pending.isBusy('web')).toBe(false);
-        await api('start');
-        land();
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('is left alone if a stop was all that was asked for', async () => {
-        web();
-        hang('stop');
-        await api('restart');
-        await api('stop');
-        land();
-        await settle();
-        expect(host.state()).toEqual({ web: false });
-    });
-
-    it('is no longer waited for after a day of the container running', async () => {
-        web();
-        hang('stop');
-        await api('restart');
-        answerAgain();
-        const now = Date.now();
-        vi.spyOn(Date, 'now').mockReturnValue(now + DAY - 1000);
-        await settle();
-        expect(pending.names()).toEqual(['web']);
-        Date.now.mockReturnValue(now + DAY + 1000);
-        await settle();
-        expect(pending.names()).toEqual([]);
-        expect(logged()).toContain('no longer waited for');
-    });
-
-    it('is waited for however long Docker does not answer', async () => {
-        web();
-        hang('stop');
-        await api('restart');
-        hang('inspect', 'stop', 'start');
-        const now = Date.now();
-        vi.spyOn(Date, 'now').mockReturnValue(now + 3 * DAY);
-        await settle();
-        answerAgain();
-        await settle();
-        host.find('web').State.Running = false;
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('is forgotten with the container', async () => {
-        web();
-        hang('stop');
-        await api('restart');
-        host.hangs = () => false;
-        await api('remove');
-        await settle();
-        expect(host.state()).toEqual({});
-        expect(pending.isBusy('web')).toBe(false);
-    });
-
-    it('does not take a container for stopped that was made since', async () => {
-        web();
-        const spec = inspectOf('web');
-        hang('stop');
-        await api('stop');
-        answerAgain();
-        await api('remove');
-        await api('create', spec);
-        await api('start');
-        expect(pending.isBusy('web')).toBe(true);
-        // By name, it reaches the new one
-        host.find('web').State.Running = false;
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(pending.names()).toEqual([]);
-    });
-});
-
-describe('a start that Docker does not answer', () => {
-    it('is sent again', async () => {
-        web({ running: false });
         hang('start');
-        await api('start');
+        await api('restart');
+        expect(host.state()).toEqual({ web: false });
+        // Docker still gives none
+        await recover();
         answerAgain();
-        await settle();
+        await recover();
         expect(host.state()).toEqual({ web: true });
-        expect(pending.names()).toEqual([]);
     });
 
-    it('is not after a refusal, which the caller has been told', async () => {
-        web({ running: false });
+    it.each([
+        'port is already allocated',
+        'container did not start: timeout: context deadline exceeded',
+        'dial tcp 10.0.0.1:443: connect: connection refused',
+        'No such container: web',
+    ])('is over with a refused start: %s', async (reason) => {
+        web();
+        host.fail = (args) => args[1] === 'start' && `Error response from daemon: ${reason}`;
+        expect(await api('restart')).toContain(reason);
+        expect(pending.names()).toEqual([]);
+        host.fail = () => null;
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+        expect(await pruned()).toBe('pruned');
+    });
+
+    it('is over with a refused start by a job', async () => {
+        web();
+        host.fail = (args) => {
+            if (args[1] === 'restart') down('web');
+            return ['restart', 'start'].includes(args[1]) && 'Error response from daemon: port is already allocated';
+        };
+        await actions.restartWithDependencies('web');
+        host.fail = () => null;
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('is over, and reported, when the start that finishes it is refused', async () => {
+        web();
+        hang('stop');
+        await api('restart');
+        land();
         host.fail = (args) => args[1] === 'start' && 'Error response from daemon: port is already allocated';
-        expect(await api('start')).toContain('port');
-        expect(pending.names()).toEqual([]);
-    });
-
-    it('is, after a refusal, if a restart has taken it down', async () => {
-        web();
-        host.fail = (args) => args[1] === 'start' && 'Error response from daemon: device busy';
-        await api('restart');
-        expect(host.state()).toEqual({ web: false });
+        await recover();
+        expect(logged()).toMatch(/needs attention: web: .*port is already allocated/);
         host.fail = () => null;
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('is tried only once a minute', async () => {
-        web();
-        host.fail = (args) => args[1] === 'start' && 'device busy';
-        await api('restart');
-        _setRetry();
-        await settle();
-        host.fail = () => null;
-        await settle();
+        await recover();
         expect(host.state()).toEqual({ web: false });
-        const now = Date.now();
-        vi.spyOn(Date, 'now').mockReturnValue(now + 61_000);
-        await settle();
-        expect(host.state()).toEqual({ web: true });
     });
-});
 
-describe('a removal that was given up on', () => {
-    /** As a primary does it: stop, remove, create, all with the inspect from before. */
-    const replaceUntilCreate = async (...hanging) => {
+    it('sends a notification for what it only reports', async () => {
+        const db = t.getDb();
+        db.prepare("INSERT OR IGNORE INTO notification_trigger (name) VALUES ('stateChange')").run();
+        const trigger = db.prepare("SELECT id FROM notification_trigger WHERE name = 'stateChange'").get().id;
+        db.prepare("INSERT INTO notification_link (name, platform_id, platform_parameters, trigger_ids) VALUES ('x', 99, '{}', ?)").run(JSON.stringify([trigger]));
         web();
-        const spec = inspectOf('web');
+        hang('stop');
+        await api('restart');
+        answerAgain();
+        later(11 * MINUTE);
+        await recover();
+        await vi.waitFor(() => expect(fs.readFileSync(path.join(NOTIFY_LOG, 'notify.log'), 'utf8')).toContain('stateChange'));
+        db.prepare('DELETE FROM notification_link').run();
+    });
+
+    it('that was started late names those on its network, and does not touch them', async () => {
+        web();
+        host.add('dep', { id: id('b'), network: `container:${id('a')}` });
+        hang('stop');
+        await api('restart');
+        land();
+        t.calls.length = 0;
+        await recover();
+        expect(host.changes()).toEqual([['container', 'start', id('a')]]);
+        expect(logged()).toMatch(/needs attention: web: .*dep/);
+    });
+
+    it('is over after a Compose command through the agent', async () => {
+        web();
+        hang('stop');
+        await api('restart');
+        await t.get('/api/docker/compose/command?name=web&params=stop').catch(() => {});
+        land();
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+    });
+
+    it('is over although the record cannot be written', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        web();
+        host.add('other', { id: id('c') });
+        hang('stop');
+        await api('restart');
+        await api('restart', { name: 'other' });
+        answerAgain();
+        fs.mkdirSync(`${pending.FILE}.tmp`);
         await api('stop');
-        hang(...hanging);
-        await api('remove');
-        return api('create', spec);
-    };
-
-    it.each([false, true])('is finished by the create that follows, or by the agent, restarted: %s', async (restarted) => {
-        const result = await replaceUntilCreate('rm');
-        expect(result.Id).toBeUndefined();
-        expect(result.message).toContain('The agent goes on trying');
-        expect(host.find('web').Id).toBe(id('a'));
-        if (restarted) restartAgent();
-        land();
-        expect(host.state()).toEqual({});
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(host.find('web').Id).not.toBe(id('a'));
-        expect(pending.names()).toEqual([]);
-    });
-
-    it('is asked for again by the create', async () => {
-        web();
-        const spec = inspectOf('web');
-        hang('rm');
-        await api('remove');
-        answerAgain();
-        expect((await api('create', spec)).Id).toHaveLength(64);
-        expect(host.containers.map((c) => c.Id)).not.toContain(id('a'));
-        // The first one, which Docker now gets to, is not for the new container
-        await api('start');
-        host.land();
-        expect(host.state()).toEqual({ web: true });
-    });
-
-    it('was not sent if Docker could not say what it is for, and is then', async () => {
-        const result = await replaceUntilCreate('rm', 'inspect');
-        expect(result.message).toContain('goes on trying');
-        expect(host.changes().filter((args) => args[1] === 'rm')).toEqual([]);
-        answerAgain();
-        host.find('web').Created = '2026-01-01T00:00:00Z';
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(host.find('web').Id).not.toBe(id('a'));
-    });
-
-    it('does not start one that was stopped', async () => {
-        web({ running: false });
-        const spec = inspectOf('web');
-        hang('rm');
-        await api('remove');
-        await api('create', spec);
-        land();
-        await settle();
-        expect(host.state()).toEqual({ web: false });
-        expect(pending.names()).toEqual([]);
-    });
-
-    it('takes back a create that was asked for before it, and not one after it', async () => {
-        web();
-        const spec = inspectOf('web');
-        let release;
-        const held = actions.inOrder('web', () => new Promise((resolve) => { release = resolve; }));
-        const steps = [api('remove'), new Promise((resolve) => { setTimeout(resolve, 20); }).then(() => api('create', spec))];
-        await vi.waitFor(() => expect(pending.get('web')?.create).toBeDefined());
-        release();
-        await held;
-        expect((await Promise.all(steps))[1].Id).toHaveLength(64);
-
-        getDocker._setInstance({ createContainer: async () => { throw new Error('connect ECONNREFUSED'); } });
-        await api('remove');
-        await api('create', spec);
-        expect(pending.isBusy('web')).toBe(true);
-        await api('remove');
-        expect(pending.names()).toEqual([]);
+        fs.rmdirSync(`${pending.FILE}.tmp`);
+        restartAgent();
+        await recover();
+        expect(host.state().web).toBe(false);
     });
 });
 
-describe('a create that Docker does not answer', () => {
-    const spec = () => {
+describe('a create or removal that fails', () => {
+    it.each([
+        ['is refused', Object.assign(new Error('No such image: app:1'), { statusCode: 404 })],
+        ['gets no answer', new Error('socket hang up')],
+    ])('is not done later when it %s, only reported', async (_, error) => {
         web();
         const body = inspectOf('web');
         host.containers.length = 0;
-        return body;
-    };
-
-    it.each([
-        ['is started once it is there', true],
-        ['is sent again if it never came', false],
-    ])('%s', async (_, comes) => {
-        const body = spec();
-        update._setDelay(1, 20);
-        getDocker._setInstance({ createContainer: () => new Promise(() => {}) });
-        expect((await api('create', body)).message).toContain('did not answer');
+        host.onCreate = () => { throw error; };
+        expect(await api('create', body)).toEqual({ message: error.message, debug: { dependencyFile: null } });
+        expect(pullsLog()).toContain(`needs attention: web: its create failed: ${error.message}`);
+        host.onCreate = () => {};
         restartAgent();
-        getDocker._setInstance({ createContainer: host.createContainer });
-        if (comes) await host.createContainer({ _query: { name: 'web' }, _body: { Image: 'app:1', HostConfig: {}, NetworkingConfig: {} } });
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(pending.names()).toEqual([]);
-        update._setDelay(1);
+        await recover();
+        expect(host.state()).toEqual({});
     });
 
-    it('is off the record once Docker has refused it', async () => {
-        const body = spec();
-        getDocker._setInstance({ createContainer: async () => { throw Object.assign(new Error('invalid mount'), { statusCode: 400 }); } });
-        expect((await api('create', body)).message).toBe('invalid mount');
-        expect(pending.names()).toEqual([]);
+    it('leaves a stopped container alone that has the name', async () => {
+        web({ running: false });
+        const spec = JSON.parse(inspectOf('web').inspect);
+        spec[0].State.Running = true;
+        expect((await api('create', { inspect: JSON.stringify(spec) })).message).toBe('Conflict. The container name "/web" is already in use');
+        await recover();
+        expect(host.state()).toEqual({ web: false });
     });
 
-    it('stays on record if what was in its way has just gone', async () => {
+    it('is reported for a removal, and not repeated', async () => {
         web();
-        const body = inspectOf('web');
-        const { createContainer } = host;
-        getDocker._setInstance({ createContainer: (request) => createContainer(request).finally(() => { host.containers.length = 0; }) });
-        expect((await api('create', body)).message).toContain('goes on trying');
-        getDocker._setInstance({ createContainer });
-        await settle();
-        expect(host.state()).toEqual({ web: true });
+        hang('rm');
+        expect(await api('remove')).toContain('timed out');
+        expect(pullsLog()).toContain('needs attention: web: its removal failed');
+        answerAgain();
+        t.calls.length = 0;
+        await recover();
+        expect(host.changes()).toEqual([]);
     });
-
-    it('starts an original that is still there, down', async () => {
-        web();
-        const body = inspectOf('web');
-        await api('stop');
-        expect((await api('create', body)).message).toContain('already in use');
-        await settle();
-        expect(host.state()).toEqual({ web: true });
-        expect(host.find('web').Id).toBe(id('a'));
-    });
-
-    it('keeps its record from others, as it can hold secrets', async () => {
-        const body = spec();
-        getDocker._setInstance({ createContainer: async () => { throw new Error('connect ECONNREFUSED'); } });
-        await api('create', body);
-        expect(fs.statSync(pending.FILE).mode & 0o777).toBe(0o600);
-        expect(logged()).toBe('');
-    });
-});
-
-it('starts a new container whose caller has not waited for it', async () => {
-    web();
-    const body = JSON.parse(inspectOf('web').inspect)[0];
-    host.containers.length = 0;
-    const { postContainerCreate } = require('../../controllers/docker.js');
-    const socket = { destroyed: false };
-    host.onCreate = () => { socket.destroyed = true; };
-    await postContainerCreate({ params_: { inspect: body }, socket }, { json: () => {}, status: () => {} });
-    expect(host.state()).toEqual({ web: true });
 });
 
 describe('a prune between the steps of a primary', () => {
-    const pull = () => api('pull', { name: 'app:1' });
-    const later = (ms) => {
-        const now = Date.now();
-        vi.spyOn(Date, 'now').mockReturnValue(now + ms);
-    };
-
-    it('is held off from the pull until the new container is started, also over a restart of the agent', async () => {
+    it('is held off from the pull until the create, also over a restart of the agent', async () => {
         web();
         const spec = inspectOf('web');
-        await pull();
-        expect(await pruned()).toContain('app:1 was pulled');
+        await api('pull', { name: 'app:1' });
         restartAgent();
         expect(await pruned()).toContain('app:1 was pulled');
         await api('stop');
         await api('remove');
         expect(await pruned()).toContain('held');
+        expect(fs.readFileSync(pending.FILE, 'utf8')).not.toContain('Config');
         await api('create', spec);
-        expect(await pruned()).toContain('held: web');
-        await api('start');
         expect(await pruned()).toBe('pruned');
     });
 
-    it('is held off after a removal without a pull', async () => {
+    it.each(['pull', 'remove'])('is held off for half an hour at most after a %s', async (action) => {
         web();
-        await api('remove');
-        expect(await pruned()).toContain('held: web');
-    });
-
-    it('is held off for a quarter of an hour after the last step', async () => {
-        web();
-        await pull();
-        later(14 * 60_000);
-        await api('stop');
-        vi.restoreAllMocks();
-        later(28 * 60_000);
+        await api(action, { name: action === 'pull' ? 'app:1' : 'web' });
+        later(29 * MINUTE);
         expect(await pruned()).toContain('held');
-        vi.restoreAllMocks();
-        later(30 * 60_000);
+        later(2 * MINUTE);
         expect(await pruned()).toBe('pruned');
-        await settle();
+        await recover();
         expect(fs.existsSync(pending.FILE)).toBe(false);
-    });
-
-    it('is not held off for ever by one step after another', async () => {
-        web();
-        await pull();
-        const now = Date.now();
-        vi.spyOn(Date, 'now');
-        for (let minutes = 10; minutes <= 190; minutes += 10) {
-            Date.now.mockReturnValue(now + minutes * 60_000);
-            await api('stop');
-        }
-        expect(await pruned()).toBe('pruned');
     });
 
     it.each(['pull', 'create', 'remove'])('that runs already holds up a %s', async (action) => {
@@ -539,46 +398,34 @@ describe('a prune between the steps of a primary', () => {
     });
 });
 
-describe('the recovery', () => {
-    it('undoes an update and settles the rest whatever the pulls task is set to', async () => {
-        t.getDb().prepare("INSERT INTO settings (name, value) VALUES ('taskPullsDisabled', '1') ON CONFLICT (name) DO UPDATE SET value = '1'").run();
-        web({ running: false });
-        host.add('other', { id: id('c'), running: false });
-        fs.writeFileSync(JOURNAL, JSON.stringify({ web: { committed: false, containers: [{ name: 'web', id: id('a'), wasRunning: true }] } }));
-        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-        const stop = recovery.start(log);
-        pending.startSent('other');
-        vi.advanceTimersByTime(60_000);
-        await vi.waitFor(() => expect(host.state()).toEqual({ web: true, other: true }));
-        await update.recover(log);
-        expect(fs.existsSync(JOURNAL)).toBe(false);
-        stop();
-        t.getDb().prepare("DELETE FROM settings WHERE name = 'taskPullsDisabled'").run();
-    });
+it('undoes an update whatever the pulls task is set to', async () => {
+    t.getDb().prepare("INSERT INTO settings (name, value) VALUES ('taskPullsDisabled', '1') ON CONFLICT (name) DO UPDATE SET value = '1'").run();
+    web({ running: false });
+    fs.writeFileSync(JOURNAL, JSON.stringify({ web: { committed: false, containers: [{ name: 'web', id: id('a'), wasRunning: true }] } }));
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const stop = recovery.start(log);
+    vi.advanceTimersByTime(MINUTE);
+    await vi.waitFor(() => expect(update.unfinished()).toBe(false));
+    expect(host.state()).toEqual({ web: true });
+    stop();
+    t.getDb().prepare("DELETE FROM settings WHERE name = 'taskPullsDisabled'").run();
 });
 
 describe('the record', () => {
-    it.each(['nope', '[]', 'null', '{"containers":[1],"holds":{"a":null}}'])('can be %s', async (text) => {
+    it.each([
+        'nope', '[]', 'null',
+        '{"restarts":{"web":{}},"holds":{"a":{}}}',
+        JSON.stringify({ restarts: { web: { id: 'web', since: Date.now() } } }),
+        JSON.stringify({ containers: { web: { stops: 0, wanted: true, id: id('a'), since: Date.now(), create: { inspect: { Config: { Env: ['A=secret'] } }, start: true }, removal: { id: id('a') } } } }),
+    ])('is deleted if it has nothing that is known, without acting on it: %s', async (text) => {
+        web({ running: false });
         fs.writeFileSync(pending.FILE, text);
         restartAgent();
-        await settle();
+        await recover();
+        expect(host.state()).toEqual({ web: false });
+        expect(host.changes()).toEqual([]);
+        expect(fs.existsSync(pending.FILE)).toBe(false);
         expect(await pruned()).toBe('pruned');
-    });
-
-    it('that cannot be written does not keep a container from being restarted', async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => {});
-        web();
-        fs.mkdirSync(`${pending.FILE}.tmp`);
-        try {
-            hang('stop');
-            await api('restart');
-            land();
-            await settle();
-            expect(host.state()).toEqual({ web: true });
-            expect(console.warn).toHaveBeenCalled();
-        } finally {
-            fs.rmdirSync(`${pending.FILE}.tmp`);
-        }
     });
 
     it('works for any name', async () => {
@@ -587,7 +434,19 @@ describe('the record', () => {
         await api('restart', { name: 'constructor' });
         restartAgent();
         land();
-        await settle();
+        await recover();
         expect(host.state()).toEqual({ constructor: true });
     });
+});
+
+it.each([
+    [{ timedOut: true }, true],
+    [{ code: 1, stderr: 'error during connect: Post "http://...": EOF' }, true],
+    [{ code: 1, stderr: 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.' }, true],
+    [{ code: 1, stderr: 'Error response from daemon: timed out: Cannot connect to the Docker daemon' }, false],
+    [{ code: 1, stderr: 'permission denied' }, false],
+    [{}, false],
+])('takes %j for no answer: %s', async (result, expected) => {
+    t.docker(() => result);
+    expect((await runStreams(['ps'])).noAnswer).toBe(expected);
 });

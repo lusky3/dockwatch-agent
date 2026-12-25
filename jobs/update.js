@@ -11,8 +11,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, sendStop, sendStart, orThrow, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
+    SUFFIX, ACTION_TIMEOUT_MS, inOrder, stopCommand, startCommand, createFromInspect, refreshDependencies, findParent, isUp, _setCreateTimeout,
 } = require('../utils/containerActions');
+const { alert } = require('../utils/attention');
 const { unknownVolume } = require('../utils/createPayload');
 const { runJson, runStrict, assertRef } = require('../utils/dockerCli');
 const { CONFIG_DIR, writeRecord } = require('../utils/fileStore');
@@ -44,19 +45,34 @@ function reasonOf(error) {
 // --- Docker, with every failure a rejection ---
 
 const change = (args, timeoutMs = ACTION_TIMEOUT_MS) => runStrict(args, { timeoutMs });
-// The journal says that it is to run
-const start = async (name) => orThrow(await sendStart(name, { recorded: true }));
+const start = (name) => {
+    const { args, timeoutMs } = startCommand(name);
+    return change(args, timeoutMs);
+};
 const rename = (from, to) => change(['container', 'rename', from, to]);
 
-/**
- * Stops one that is to run again, or to be replaced. If Docker does not finish that in time, it
- * stays on record as one to start again, also once the update is undone: the stop can still come.
- */
-async function stop(name, row) {
-    const result = await sendStop(name, row, { wanted: true });
-    // From here on the journal has it
-    pending.settled(name);
-    orThrow(result);
+function stop(name, row) {
+    const { args, timeoutMs } = stopCommand(name, row);
+    return change(args, timeoutMs);
+}
+
+function forgetStop(entry) {
+    delete entry.stopSent;
+    delete entry.startedAt;
+    delete entry.waiting;
+}
+
+/** Stops the container of a journal entry. If Docker gives no answer, or the agent is killed, the entry keeps when it was sent. */
+async function stopEntry(entry, row, save) {
+    Object.assign(entry, { stopSent: Date.now(), startedAt: row.State.StartedAt });
+    save();
+    try {
+        await stop(entry.name, row);
+        forgetStop(entry);
+    } catch (error) {
+        if (!error.noAnswer) forgetStop(entry);
+        throw error;
+    }
 }
 
 /** Inspect data, or null if there is no such thing. Rejects if Docker cannot say. */
@@ -101,6 +117,8 @@ async function create(inspectData, dependencies) {
 }
 
 // --- Journal: {parent: {committed, containers: [{name, id, wasRunning, settled}]}}, the parent first ---
+// `stopSent`: when a stop was sent that Docker has not answered, to the container that
+// had run since `startedAt`. `waiting`: it was put back, and that stop can still come.
 // `settled`: it is as it was before the update, but another of the group is not
 // yet. If it is stopped from then on, someone wanted that.
 
@@ -307,13 +325,43 @@ async function hasLostNetwork(row) {
 }
 
 /**
+ * Looks after a stop without an answer, which can take the container down after it was put
+ * back. Rejects while that is to be waited for. Resolves 'over' if nothing is to be done about
+ * the container any more: that has taken too long, and what has happened since can be someone's wish.
+ */
+function lateStop(entry, old) {
+    if (!entry.stopSent) return null;
+    const { Running, StartedAt } = old.State;
+    // It was started since, so the stop has come
+    if (StartedAt !== entry.startedAt) {
+        const { waiting } = entry;
+        forgetStop(entry);
+        return waiting ? 'over' : null;
+    }
+    if (pending.inTime({ since: entry.stopSent })) {
+        if (Running) {
+            entry.waiting = true;
+            throw new Error('waiting for a stop that Docker has not answered');
+        }
+        forgetStop(entry);
+        return null;
+    }
+    const down = !Running && !entry.waiting;
+    forgetStop(entry);
+    // The update has taken it down, and nobody else
+    if (down) return null;
+    alert(entry.name, `Docker gave no answer to the stop of an update that was undone. It ${Running ? 'still runs, but the stop can still come' : 'is down'}, and is not started by the agent`);
+    return 'over';
+}
+
+/**
  * Puts an old container back under its name, running if it was. A running one
  * that has lost the network of its parent is restarted. Rejects if it is worth
  * another try.
- * @param {() => void} [unsettle]  called before a settled one is stopped
+ * @param {() => void} save  writes the entry to the journal
  * @returns {Promise<string|null>} what could not be put right for good, if anything
  */
-async function restore(entry, log, unsettle = () => {}) {
+async function restore(entry, log, save) {
     const { name, id, wasRunning } = entry;
     const old = await findById(id);
     if (entry.settled && (!old?.State.Running || old.Name !== `/${name}`)) return null;
@@ -331,12 +379,14 @@ async function restore(entry, log, unsettle = () => {}) {
         await rename(aside(name), name);
     }
     if (!wasRunning) return null;
+    const late = lateStop(entry, old);
+    if (late === 'over') return `${name} was put back, and is now left as it is`;
     if (old.State.Running) {
         if (!await hasLostNetwork(old)) return null;
         // From here on it is this that has stopped it
-        unsettle();
+        entry.settled = false;
         log(`stopping ${name}, to rejoin the network`);
-        await stop(name, old);
+        await stopEntry(entry, old, save);
     }
     await startAgain(name, log);
     return null;
@@ -351,14 +401,9 @@ async function settleGroup(parent, containers, step) {
     const errors = [];
     const done = [];
     const save = () => writeJournal(parent, { ...readJournal()[parent], containers });
-    const unsettle = (entry) => () => {
-        if (!entry.settled) return;
-        entry.settled = false;
-        save();
-    };
     for (const entry of containers) {
         try {
-            await step(entry, unsettle(entry));
+            await step(entry, save);
             done.push(entry);
         } catch (error) {
             errors.push(`${entry.name}: ${reasonOf(error)}`);
@@ -366,7 +411,7 @@ async function settleGroup(parent, containers, step) {
     }
     if (errors.length) {
         for (const entry of done) entry.settled = true;
-        if (done.length) save();
+        save();
         throw new Error(errors.join('; '));
     }
     writeJournal(parent, null);
@@ -375,8 +420,8 @@ async function settleGroup(parent, containers, step) {
 /** Puts a group back. Resolves what could not be put right, for good; rejects if it is worth another try. */
 async function restoreGroup(parent, containers, log) {
     const problems = [];
-    await settleGroup(parent, containers, async (entry, unsettle) => {
-        const problem = await restore(entry, log, unsettle);
+    await settleGroup(parent, containers, async (entry, save) => {
+        const problem = await restore(entry, log, save);
         if (!problem) return;
         log(problem);
         problems.push(problem);
@@ -388,29 +433,27 @@ async function removeOld({ name, id }, log) {
     const old = await findById(id);
     if (!old) return;
     // Docker itself starts a restart: always container when the daemon restarts
-    if (old.State.Running) {
-        const { args, timeoutMs } = stopCommand(aside(name), old);
-        await change(args, timeoutMs);
-    }
+    if (old.State.Running) await stop(aside(name), old);
     log(`removing the old ${name}`);
     await change(['container', 'rm', id]);
 }
 
 /** Removes the old containers of a complete update. */
-const finishGroup = (parent, containers, log) => settleGroup(parent, containers, async (entry, unsettle) => {
+const finishGroup = (parent, containers, log) => settleGroup(parent, containers, async (entry, save) => {
     const current = await findByName(entry.name);
     if (current && current.Id !== entry.id) return removeOld(entry, log);
     const { settled } = entry;
-    const problem = await restore(entry, log, unsettle);
+    const problem = await restore(entry, log, save);
     if (!settled) log(problem ?? `the new ${entry.name} has gone, the old one is back`);
 });
 
 // --- Replace ---
 
-async function swap({ name, wasRunning }, row, dependencies, log) {
+async function swap(entry, row, dependencies, log, save) {
+    const { name, wasRunning } = entry;
     if (wasRunning) {
         log(`stopping ${name}`);
-        await stop(name, row);
+        await stopEntry(entry, row, save);
     }
     log(`renaming ${name} to ${aside(name)}`);
     await rename(name, aside(name));
@@ -426,7 +469,7 @@ async function swap({ name, wasRunning }, row, dependencies, log) {
 
 function refuseUnfinished(name) {
     if (unfinishedNames().has(name)) throw new Error(`an earlier update of ${name} is unfinished`);
-    if (pending.isBusy(name)) throw new Error(`Docker has yet to finish an earlier stop, start or create of ${name}`);
+    if (pending.get(name)) throw new Error(`the last restart of ${name} is unfinished`);
 }
 
 /** Rejects, as 'held', if the pulled image must not be used. */
@@ -463,12 +506,7 @@ async function undo(parent, containers, error, log) {
     const reason = reasonOf(error);
     log(`update of ${parent} failed: ${reason}`);
     try {
-        const problems = await restoreGroup(parent, containers, log);
-        for (const { name } of containers.filter((entry) => pending.isBusy(entry.name))) {
-            problems.push(`Docker has yet to finish a stop of ${name}, which is started again when that takes it down`);
-            log(problems.at(-1));
-        }
-        return [reason, ...problems].join('; ');
+        return [reason, ...await restoreGroup(parent, containers, log)].join('; ');
     } catch (restoreError) {
         const problem = `not restored yet: ${reasonOf(restoreError)}`;
         log(`${parent} is ${problem}`);
@@ -480,8 +518,9 @@ async function undo(parent, containers, error, log) {
 async function replaceGroup(names, { before, beforeImage, pulled, dependencies, review }, log) {
     const { sources, containers } = await prepare(names, before, beforeImage, pulled, review);
     const [parent] = names;
+    const save = () => writeJournal(parent, { committed: false, containers });
     try {
-        for (const [i, entry] of containers.entries()) await swap(entry, sources[i], dependencies, log);
+        for (const [i, entry] of containers.entries()) await swap(entry, sources[i], dependencies, log, save);
         writeJournal(parent, { committed: true, containers });
     } catch (error) {
         return undo(parent, containers, error, log);
@@ -593,6 +632,21 @@ async function setAsideNames() {
     return names.filter((name) => name.endsWith(SUFFIX) && !name.includes('/')).map((name) => name.slice(0, -SUFFIX.length)).filter(Boolean);
 }
 
+/**
+ * Has recover() leave a container as it is that someone stops: what it does not know, it would
+ * start again. Call it in the turn of the container.
+ */
+function leaveStopped(ref) {
+    const name = ref.replace(/^\//, '');
+    const journal = readJournal();
+    for (const [parent, group] of Object.entries(journal)) {
+        const entries = group.containers.filter((entry) => entry.wasRunning && (entry.name === name || (/^[0-9a-f]+$/.test(name) && entry.id.startsWith(name))));
+        if (!entries.length) continue;
+        for (const entry of entries) entry.wasRunning = false;
+        writeJournal(parent, group);
+    }
+}
+
 let recovering = null;
 
 /** Finishes or undoes what a killed or cut off update left behind. Never rejects. A call during another shares that. */
@@ -628,4 +682,4 @@ const _setDelay = (upMs, createMs) => {
     _setCreateTimeout(createMs);
 };
 
-module.exports = { SUFFIX, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };
+module.exports = { SUFFIX, leaveStopped, ageOf, watching, replaceContainer, recover, stopBlocker, listAll, unfinished, unfinishedNames, replacing, updating, updateBlocker, reasonOf, _setDelay };

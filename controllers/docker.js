@@ -1,14 +1,15 @@
 const getDocker = require('../utils/docker');
 const { run, runStreams, runStrict, runJson, dockerStats, toJsonArray, assertRef } = require('../utils/dockerCli');
 const { readJsonFile } = require('../utils/fileStore');
+const { report } = require('../utils/attention');
 const pending = require('../utils/pending');
 const { clearCache } = require('../utils/processList');
 const { whileUpdating } = require('../utils/pruneLock');
-const { createForCaller } = require('../utils/settle');
+const { leaveStopped } = require('../jobs/update');
 const autoRun = require('../utils/autoRun');
 const buildCreatePayload = require('../utils/createPayload');
 const {
-    inOrder, inOrderOf, stopContainer, startContainer, killContainer, removeContainer, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
+    inOrder, inOrderOf, stopContainer, stopToRestart, startContainer, createContainer, removeLateCreate, shortId, usedImages, orphanImages, orphanNetworks, orphanVolumes,
 } = require('../utils/containerActions');
 const { truthy } = require('../middleware/params');
 
@@ -18,7 +19,6 @@ const { truthy } = require('../middleware/params');
 
 const ACTION_TIMEOUT_MS = 150_000;
 const LONG_TIMEOUT_MS = 15 * 60_000;
-const HOLD_AFTER_PULL_MS = 15 * 60_000;
 const INSPECT_TIMEOUT_MS = 15_000;
 
 const send = (res, result) => res.json({ code: 200, response: { result } });
@@ -26,7 +26,7 @@ const send = (res, result) => res.json({ code: 200, response: { result } });
 /** Wraps a handler that returns the result; thrown errors keep their status. */
 const handle = (fn) => async (req, res) => {
     try {
-        send(res, await fn(req.params_, req));
+        send(res, await fn(req.params_));
     } catch (error) {
         const status = error.status || 500;
         res.status(status).json({ code: status, error: error.message });
@@ -34,9 +34,9 @@ const handle = (fn) => async (req, res) => {
 };
 
 /** A handler that changes containers or images, so the cached state is stale. */
-const mutate = (fn) => handle(async (params, req) => {
+const mutate = (fn) => handle(async (params) => {
     try {
-        return await fn(params, req);
+        return await fn(params);
     } finally {
         clearCache();
     }
@@ -142,15 +142,29 @@ function dependenciesOf(name) {
 }
 
 /**
+ * Runs fn, which takes a container down, in its turn. The agent does not start it again
+ * after that, whatever restart or update it has yet to finish.
+ */
+function toStayDown(ref, fn) {
+    // Also at once, as the turn can take minutes to come
+    pending.drop(ref);
+    return inOrderOf(ref, () => {
+        pending.drop(ref);
+        leaveStopped(ref);
+        return fn();
+    });
+}
+
+/**
  * Run the steps for a container and, when asked, for the containers that depend
  * on it. With `dependencies` the result is upstream's list of log lines.
  */
-const containerAction = (steps, heading) => mutate(async (params) => {
+const containerAction = (steps, heading, inTurn = inOrderOf) => mutate(async (params) => {
     const name = ref(params, 'name');
     const log = [];
     let output;
     // In one turn: an update between a stop and a start would take the container for a stopped one
-    const apply = (target) => inOrderOf(target, async () => {
+    const apply = (target) => inTurn(target, async () => {
         for (const [action, fn] of steps) {
             output = await fn(target);
             log.push(logLine(action, output));
@@ -170,31 +184,35 @@ const containerAction = (steps, heading) => mutate(async (params) => {
 
 // The headings, typos included, are upstream's
 const postContainerStart = containerAction([['start', startContainer]], 'starting dependenices...');
-const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...');
-const postContainerRestart = containerAction([['stop', (name) => stopContainer(name, { restarting: true })], ['start', startContainer]], 'restarting dependencies...');
+const postContainerStop = containerAction([['stop', stopContainer]], 'stopping dependenices...', toStayDown);
+const postContainerRestart = containerAction([['stop', stopToRestart], ['start', startContainer]], 'restarting dependencies...');
 
 const postContainerKill = mutate((params) => {
     const name = ref(params, 'name');
-    return inOrderOf(name, () => killContainer(name));
+    return toStayDown(name, () => run(['container', 'kill', name], { timeoutMs: ACTION_TIMEOUT_MS }));
 });
 
 const postContainerRemove = mutate((params) => {
     const name = ref(params, 'name');
-    const earlier = pending.creates();
-    // A running prune would take its image, which the next step may need
-    return inOrderOf(name, () => whileUpdating(() => removeContainer(name, earlier)));
+    // A running prune would take its image, which a create may need next
+    return toStayDown(name, () => whileUpdating(async () => {
+        pending.hold(name);
+        const { ok, stdout, stderr } = await runStreams(['container', 'rm', '-f', name], { timeoutMs: ACTION_TIMEOUT_MS });
+        if (!ok) report(name, `its removal failed: ${stderr.trim()}`);
+        return stdout + stderr;
+    }));
 });
 
 // `name` is an image reference here
 const postContainerPull = mutate(async (params) => {
     const image = ref(params, 'name');
     const pull = whileUpdating(async () => {
-        // Until the create, which is some requests away. Also if it is given up on: Docker can go on.
-        pending.hold(image, LONG_TIMEOUT_MS + HOLD_AFTER_PULL_MS);
+        pending.hold(image);
         try {
             return await run(['image', 'pull', image], { timeoutMs: LONG_TIMEOUT_MS });
         } finally {
-            pending.hold(image, HOLD_AFTER_PULL_MS);
+            // Anew, until the create, which is some requests away
+            pending.hold(image);
         }
     });
     pulls.set(image, pull);
@@ -223,9 +241,8 @@ function parseInspect(value) {
 }
 
 // Creates but does not start: the primary starts it. It has already removed the
-// original by now, so a refusal must reach it with Docker's own message, and what
-// Docker has not answered is seen to by the agent.
-const postContainerCreate = mutate(async (params, req) => {
+// original by now, so a refusal must reach it with Docker's own message.
+const postContainerCreate = mutate(async (params) => {
     const inspect = parseInspect(need(params, 'inspect'));
     let debug;
     let name;
@@ -233,19 +250,20 @@ const postContainerCreate = mutate(async (params, req) => {
         const built = buildCreatePayload(inspect, readJsonFile('dependency'));
         debug = built.debug;
         name = assertRef(built.container);
-        const source = Array.isArray(inspect) ? inspect[0] : inspect;
-        // From here on, as the steps before it can take minutes
-        pending.createAsked(name, source, Boolean(source.State?.Running));
         // Queued behind the stop and remove of this name, and ahead of its start
         const Id = await inOrder(name, async () => {
             await pulls.get(built.payload.Image)?.catch(() => {});
-            // A caller that has gone sends no start
-            return whileUpdating(() => createForCaller(name, built.payload, () => Boolean(req.socket?.destroyed)));
+            return whileUpdating(async () => {
+                await removeLateCreate(name);
+                return createContainer(name, built.payload);
+            });
         });
+        pending.release(name, built.payload.Image);
         return { Id, Warnings: [], debug };
     } catch (error) {
-        const reason = error.json?.message || error.message;
-        return { message: pending.get(name)?.create ? `${reason}. The agent goes on trying.` : reason, debug };
+        const message = error.json?.message || error.message;
+        report(name ?? 'a container', `its create failed: ${message}`);
+        return { message, debug };
     }
 });
 
@@ -328,7 +346,10 @@ const getContainerShell = handle(async (params) => {
 
 const getComposeCommand = mutate((params) => {
     const name = ref(params, 'name');
-    return run(['compose', ...split(need(params, 'params')), name], { timeoutMs: LONG_TIMEOUT_MS });
+    const command = split(need(params, 'params'));
+    // It can stop any container
+    pending.dropAll();
+    return run(['compose', ...command, name], { timeoutMs: LONG_TIMEOUT_MS });
 });
 
 module.exports = {
