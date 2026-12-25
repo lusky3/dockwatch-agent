@@ -127,7 +127,9 @@ describe('replaceContainer', () => {
             vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => { if (to === JOURNAL) steps.push('rename'); return renameSync(from, to); });
             host.after = (args) => { if (args[1] === 'stop') steps.push('stop'); };
             await replace('web');
-            expect(steps.slice(0, 4)).toEqual(['file', 'rename', 'directory', 'stop']);
+            // The results of the pull are flushed before it
+            const start = steps.indexOf('rename') - 1;
+            expect(steps.slice(start, start + 4)).toEqual(['file', 'rename', 'directory', 'stop']);
         });
 
         it('does without the flush of its directory where that is not supported', async () => {

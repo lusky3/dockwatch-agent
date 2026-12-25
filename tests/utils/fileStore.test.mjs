@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -68,14 +68,95 @@ describe('FileStore Utility', () => {
 
         it('is taken over from the old name once', () => {
             put('dependency.json', { old: 1 });
+            upgradeFiles();
             expect(readJsonFile('dependency')).toEqual({ old: 1 });
-            expect(fs.readdirSync(TEST_CONFIG_DIR)).toEqual(['dependencies.json']);
+            // Still there for going back to 2.0
+            expect(stored('dependency.json')).toEqual({ old: 1 });
+            writeJsonFile('dependency', { new: 1 });
+            upgradeFiles();
+            expect(readJsonFile('dependency')).toEqual({ new: 1 });
         });
 
         it.each([[100, 0, 'theirs'], [0, 100, 'ours']])('is the newer one if both are there', (ours, theirs, expected) => {
             put('dependency.json', 'ours', ours);
             put('dependencies.json', 'theirs', theirs);
+            upgradeFiles();
             expect(readJsonFile('dependency')).toBe(expected);
+        });
+    });
+
+    describe('a write', () => {
+        const failOn = (method, code) => vi.spyOn(fs, method).mockImplementation(() => { throw Object.assign(new Error(`${code}: failed`), { code }); });
+        afterEach(() => { vi.restoreAllMocks(); });
+
+        it.each(['writeFileSync', 'fsyncSync', 'renameSync'])('that fails leaves the file as it was (%s)', (method) => {
+            writeJsonFile('commands', { a: 1 });
+            failOn(method, 'ENOSPC');
+            expect(() => writeJsonFile('commands', { b: 2 })).toThrow('ENOSPC');
+            vi.restoreAllMocks();
+            expect(stored('commands.json')).toEqual({ a: 1 });
+            expect(fs.readdirSync(TEST_CONFIG_DIR)).toEqual(['commands.json']);
+        });
+
+        it('is complete on the disk before it takes the place of the file', () => {
+            const steps = [];
+            const { fsyncSync, renameSync } = fs;
+            vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => { steps.push('sync'); return fsyncSync(fd); });
+            vi.spyOn(fs, 'renameSync').mockImplementation((...args) => { steps.push('rename'); return renameSync(...args); });
+            writeJsonFile('state', { a: 1 });
+            expect(steps.slice(0, 2)).toEqual(['sync', 'rename']);
+        });
+
+        it('keeps the permissions, and a link', () => {
+            writeJsonFile('state', { a: 1 });
+            fs.chmodSync(at('state.json'), 0o600);
+            fs.renameSync(at('state.json'), at('real.json'));
+            fs.symlinkSync('real.json', at('state.json'));
+            writeJsonFile('state', { a: 2 });
+            expect(fs.lstatSync(at('state.json')).isSymbolicLink()).toBe(true);
+            expect(stored('real.json')).toEqual({ a: 2 });
+            expect(fs.statSync(at('real.json')).mode & 0o777).toBe(0o600);
+        });
+
+        it('goes into the file if that is a mount, which nothing can replace', () => {
+            writeJsonFile('state', { a: 1 });
+            failOn('renameSync', 'EBUSY');
+            writeJsonFile('state', { a: 2 });
+            expect(stored('state.json')).toEqual({ a: 2 });
+            expect(fs.readdirSync(TEST_CONFIG_DIR)).toEqual(['state.json']);
+        });
+    });
+
+    describe('the upgrade at the start', () => {
+        let warn;
+        beforeEach(() => {
+            warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+            fs.mkdirSync(TEST_CONFIG_DIR, { recursive: true });
+        });
+        afterEach(() => { vi.restoreAllMocks(); });
+
+        it('does not stop the start when it fails, and leaves the commands', () => {
+            const text = JSON.stringify({ a: { servers: '1' } });
+            fs.writeFileSync(at('commands.json'), text);
+            fs.writeFileSync(at('dependency.json'), '{}');
+            vi.spyOn(fs, 'fsyncSync').mockImplementation(() => { throw new Error('disk is full'); });
+            expect(() => upgradeFiles()).not.toThrow();
+            expect(fs.readFileSync(at('commands.json'), 'utf8')).toBe(text);
+            expect(warn.mock.calls.flat().join()).toMatch(/dependency.*disk is full.*commands.*disk is full/s);
+        });
+
+        it.each(['', '{"a": {"serv'])('warns of commands that cannot be read, and leaves them (%j)', (text) => {
+            fs.writeFileSync(at('commands.json'), text);
+            upgradeFiles();
+            expect(warn.mock.calls.flat().join()).toMatch(/commands\.json.*No scheduled command/);
+            expect(fs.readFileSync(at('commands.json'), 'utf8')).toBe(text);
+        });
+
+        it('says nothing when there is nothing to say', () => {
+            upgradeFiles();
+            fs.writeFileSync(at('commands.json'), '[]');
+            upgradeFiles();
+            expect(warn).not.toHaveBeenCalled();
         });
     });
 

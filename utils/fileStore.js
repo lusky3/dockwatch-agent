@@ -21,21 +21,46 @@ function filePath(name) {
     return resolved;
 }
 
+/** Whether the file cannot be replaced, as when it is a mount itself or its directory is read-only. */
+const cannotReplace = (error) => ['EBUSY', 'EXDEV', 'EACCES', 'EPERM', 'EROFS'].includes(error.code);
+
+/** The file is never seen, or left behind, with only a part of `text`. */
+function replaceFile(fp, text) {
+    const old = fs.statSync(fp, { throwIfNoEntry: false });
+    const file = old ? fs.realpathSync(fp) : fp;
+    const partial = `${file}.new`;
+    try {
+        fs.rmSync(partial, { force: true });
+        const fd = fs.openSync(partial, 'wx', old ? old.mode & 0o777 : 0o666);
+        try {
+            fs.writeFileSync(fd, text, 'utf8');
+            fs.fsyncSync(fd);
+        } finally {
+            fs.closeSync(fd);
+        }
+        fs.renameSync(partial, file);
+    } catch (error) {
+        fs.rmSync(partial, { force: true });
+        if (!old || !cannotReplace(error)) throw error;
+        fs.writeFileSync(file, text, 'utf8');
+    }
+}
+
 /**
- * Up to 2.0 the file had the endpoint's name. Moved, so that it is read once;
- * if upstream's file is there too, the one written last counts.
+ * Up to 2.0 the file had the endpoint's name. If upstream's file is there too, the
+ * one written last counts. The old one stays, for going back to 2.0.
  */
-function adoptOldFile(name, fp) {
+function adoptOldFile(name) {
+    const fp = filePath(name);
     const old = path.join(CONFIG_DIR, `${name}.json`);
-    if (old === fp || !fs.existsSync(old)) return;
-    if (!fs.existsSync(fp) || fs.statSync(old).mtimeMs > fs.statSync(fp).mtimeMs) fs.renameSync(old, fp);
+    if (!fs.existsSync(old)) return;
+    if (!fs.existsSync(fp) || fs.statSync(old).mtimeMs > fs.statSync(fp).mtimeMs) replaceFile(fp, fs.readFileSync(old, 'utf8'));
 }
 
 /** [] for a missing or unreadable file, as upstream's getFile() creates it. */
 function readJsonFile(name) {
     ensureDir();
     const fp = filePath(name);
-    adoptOldFile(name, fp);
     if (!fs.existsSync(fp)) return [];
     try {
         return JSON.parse(fs.readFileSync(fp, 'utf8'));
@@ -68,14 +93,32 @@ function writeJsonFile(name, contents) {
     ensureDir();
     if (name === 'commands') contents = numberServers(contents) ?? contents;
     const text = typeof contents === 'string' ? contents : JSON.stringify(contents, null, 2);
-    fs.writeFileSync(filePath(name), text, 'utf8');
+    replaceFile(filePath(name), text);
 }
 
-/** Brings files that an older version left up to date. */
-function upgradeFiles() {
-    readJsonFile('dependency');
-    const commands = numberServers(readJsonFile('commands'));
+function upgradeCommands() {
+    const fp = filePath('commands');
+    if (!fs.existsSync(fp)) return;
+    const text = fs.readFileSync(fp, 'utf8');
+    try {
+        JSON.parse(text);
+    } catch (error) {
+        console.warn(`WARNING: ${fp} cannot be read (${error.message}). No scheduled command runs until it is repaired, or saved again from Dockwatch.`);
+        return;
+    }
+    const commands = numberServers(text);
     if (commands) writeJsonFile('commands', commands);
+}
+
+/** Brings files that an older version left up to date, at the start. Goes on without what fails. */
+function upgradeFiles() {
+    for (const [name, upgrade] of [['dependency', () => adoptOldFile('dependency')], ['commands', upgradeCommands]]) {
+        try {
+            upgrade();
+        } catch (error) {
+            console.warn(`WARNING: the ${name} file of an earlier version could not be upgraded: ${error.message}`);
+        }
+    }
 }
 
 module.exports = { readJsonFile, writeJsonFile, upgradeFiles, fileName, FILES, CONFIG_DIR };
