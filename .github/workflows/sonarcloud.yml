@@ -9,6 +9,9 @@ on:
 jobs:
   sonarcloud:
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      id-token: write # Exchanged for a short-lived SonarQube Cloud token
     steps:
       - uses: actions/checkout@v7
         with:
@@ -23,10 +26,11 @@ jobs:
       - run: npm ci
       - run: npm run test:coverage
 
+      - name: Authenticate to SonarQube Cloud (OIDC)
+        uses: SonarSource/sonarqube-auth-action@v1
+
       - name: SonarCloud Scan
         uses: SonarSource/sonarqube-scan-action@v9
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >
             -Dsonar.projectKey=lusky3_dockwatch-agent
